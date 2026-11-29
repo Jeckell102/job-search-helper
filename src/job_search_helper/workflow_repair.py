@@ -397,6 +397,10 @@ def _task(project, request, *, scoped=False, ordinary=False):
     successor_key = 'ordinary_wrapper_request:successor:' + key_digest
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
+        if ordinary:
+            from .ordinary_wrapper_attempts import registration
+            # Keep a retryable failure pending throughout its cooldown.
+            return registration(db, request, wait_for_cooldown=False)[0]
         rows = db.execute(
             "SELECT s.key,t.id,t.state FROM settings s LEFT JOIN tasks t ON t.id=json_extract(s.value,'$') "
             "WHERE s.key IN (?,?)", (key, successor_key)).fetchall()
