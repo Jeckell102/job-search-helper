@@ -20,3 +20,14 @@ PYTHONPATH=src python -m pytest -q -o pythonpath= \
 ```
 
 The current ordinary workflow lacks an enrolled live qualification profile for either request. Real employer evidence and a successful native release and retry are still required to report either ordinary repair as complete.
+
+### Independent public inventory check
+
+Run the comparison from the trusted installed checkout with the candidate's exported JSON inventory (`status`, `ats`, `source_url`, `outcome_failure` and full `jobs` array). The checker reads the employer’s board, its sitemap and every listed job detail itself. It compares exact IDs, URLs, titles and full descriptions, then rereads sitemap membership.
+
+```sh
+PYTHONPATH=src:dev/wrapper-coder/tools .venv/bin/python \
+  work/jetson-repair-20261129/sitemap_witness.py COMP-0573 /path/to/ats-inventory.json
+```
+
+Use `COMP-0588` for Crown. The resulting count and cohort digest are operator evidence. The existing automated release policy only admits a verified dispatcher insertion. Automatic release of these two repairs needs authorization for the specific files they change, frozen source and test receipts, and a current enrolled provider.
