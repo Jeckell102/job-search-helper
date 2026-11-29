@@ -1,6 +1,9 @@
 """Follow offline-tested repairs through independent verification and release."""
 import json
 import time
+from contextlib import nullcontext
+from uuid import uuid4
+import ordinary_validation_lane as validation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,8 +81,9 @@ def qualify(coordinator, project, folder, task_id, request, row, *, pilot_reques
         raise ValueError('Qualification does not identify the frozen candidate.')
     if supplemental_report:
         report = dict(report, supplemental_regression=supplemental_report)
-    _write_json(folder / 'manifest.json', manifest)
-    _write_json(folder / 'public-validation.json', report)
+    with validation.commit_fence():
+        _write_json(folder / 'manifest.json', manifest)
+        _write_json(folder / 'public-validation.json', report)
     return {'state': 'LIVE_QUALIFIED', 'release_id': manifest['release_id'],
             'manifest_sha256': digest(manifest), 'capture_sha256': digest(report)}
 
@@ -102,6 +106,9 @@ def _restore_check(folder, task_id, request):
 
 def _idle(coordinator, db):
     store = coordinator.store
+    if validation.ACTIVE.get():
+        ctl, request, _, current = validation.ACTIVE.get()
+        return ctl is coordinator and validation.target(ctl, db, current['task_id'], request) == current['source_sha256']
     return (not coordinator.stop.is_set() and enabled(db) and not store.pilot_task()
             and not store.queue_enabled() and not store.campaign_enabled() and not store.autopilot_enabled()
             and not store.unresolved_inferences())
@@ -125,7 +132,8 @@ def _check_public(coordinator, project, folder, task_id, request, row, *, pilot_
             result.update(transport_retryable=True, validation_attempt=attempt,
                           retry_after=time.time() + min(3600, 60 * 2 ** min(attempt, 6)))
     result.update(task_id=task_id, company_id=request['company_id'])
-    _write_json(folder / 'status.json', result)
+    with validation.commit_fence():
+        _write_json(folder / 'status.json', result)
     return result
 
 
@@ -187,9 +195,11 @@ def catch_up_between_scrapes(coordinator, project, database):
     return catch_up_ordinary(coordinator, project, sealed_requests(database))
 
 
-def catch_up_ordinary(coordinator, project, requests):
+def catch_up_ordinary(coordinator, project, requests, *, lane='combined'):
     """Drain the exact workflow's existing drafts before taking another source baseline."""
     from sheet_wrapper_rows import read_workflow_requests
+    if lane == 'engineering':
+        from sheet_wrapper_rows import read_engineering_requests as read_workflow_requests
 
     with coordinator.store.connect() as db:
         if not enabled(db) or coordinator.stop.is_set():
@@ -198,7 +208,17 @@ def catch_up_ordinary(coordinator, project, requests):
     with coordinator.store.connect() as db:
         if not _idle(coordinator, db):
             return {'state': 'SHEET_WRAPPER_LANE_HELD'}
-    outcome = _check_waiting(coordinator, project, ordinary_requests=requests) if requests else None
+    admitted = list(requests)
+    if lane == 'engineering':
+        # Installed retries may own a newer company marker. Only the release
+        # path may continue the original identity, using its exact install proof.
+        from ordinary_public_feedback import release_folder
+        for task_id, request in waiting_tasks(coordinator.store):
+            if request not in admitted:
+                path = release_folder(coordinator.store, task_id) / 'status.json'
+                if path.exists() and _read_json(path).get('state') == 'LIVE_QUALIFIED':
+                    admitted.append(request)
+    outcome = _check_waiting(coordinator, project, ordinary_requests=admitted, lane=lane) if admitted else None
     if outcome is not None and outcome.get('state') not in {'WORKFLOW_WRAPPER_WAITING_FOR_RELEASE', 'WORKFLOW_WRAPPER_RECHECK_PENDING'}:
         return outcome
     intake = pickup(coordinator, project, reader=lambda *, already_handled: read_workflow_requests(
@@ -214,26 +234,45 @@ def _hold_waiting(coordinator, folder, task_id, request, state, reason):
         if folder.is_symlink() or (folder / 'status.json').exists():
             return {'state': 'WORKFLOW_WRAPPER_EVIDENCE_CHANGED'}
         held = {'state': state, 'task_id': task_id, 'company_id': request['company_id'], 'reason': reason}
-        _write_json(folder / 'status.json', held)
+        with validation.commit_fence():
+            _write_json(folder / 'status.json', held)
     return held
 
 
-def _check_waiting(coordinator, project, *, pilot_request=None, ordinary_requests=None):
+def _check_waiting(coordinator, project, *, pilot_request=None, ordinary_requests=None, lane='combined'):
     pending = None
     for task_id, request in waiting_tasks(coordinator.store):
         if ordinary_requests is not None and request not in ordinary_requests:
             continue
         if ordinary_requests is None and pilot_request is not None and not matches_pilot(request, pilot_request):
             continue
-        retry = coordinator.store.base / task_id / 'ordinary-supervision-retry.json'
+        task_folder = coordinator.store.base / task_id
+        retry = task_folder / ('ordinary-validation-retry.json' if lane == 'validation' else 'ordinary-supervision-retry.json')
+        lock = (validation.claim(coordinator, task_id, request) if lane == 'validation' else
+                validation.try_lock(task_folder / 'ordinary-validation-claim.lock') if lane == 'engineering'
+                else nullcontext(True))
         if ordinary_requests is not None and retry.exists():
             prior = _read_json(retry)
             if prior.get('request_sha256') == digest(request) and prior.get('retry_after', 0) > time.time():
                 pending = dict(prior, state='WORKFLOW_WRAPPER_RECHECK_PENDING')
                 continue
         try:
-            result = _check_task(coordinator, Path(project), task_id, request,
-                                 pilot_request=pilot_request, ordinary=ordinary_requests is not None)
+            if lane == 'validation':
+                from ordinary_public_feedback import release_folder
+                folder = release_folder(coordinator.store, task_id)
+                p = folder / 'status.json'
+                previous = _read_json(p) if p.exists() else {}
+                stage = previous.get('state')
+                if (stage not in {None, 'CHECKING_PUBLIC_SOURCE', 'VALIDATOR_UNAVAILABLE', 'PUBLIC_VALIDATION_HELD'}
+                        or stage == 'PUBLIC_VALIDATION_HELD' and not previous.get('transport_retryable')):
+                    continue
+            with lock as acquired:
+                if not acquired:
+                    continue
+                result = _check_task(coordinator, Path(project), task_id, request,
+                                     pilot_request=pilot_request, ordinary=ordinary_requests is not None, lane=lane)
+        except validation.ChangedClaim:
+            continue
         except Exception as exc:
             if ordinary_requests is None:
                 raise
@@ -254,18 +293,27 @@ def _check_waiting(coordinator, project, *, pilot_request=None, ordinary_request
     return pending
 
 
-def _check_task(coordinator, project, task_id, request, *, pilot_request, ordinary):
+def _check_task(coordinator, project, task_id, request, *, pilot_request, ordinary, lane='combined'):
     store = coordinator.store
     selected = request if ordinary else pilot_request
     from ordinary_public_feedback import feedback_hold, recover_held, release_folder
     folder = release_folder(store, task_id)
     status = folder / 'status.json'
     previous = _read_json(status) if status.exists() else {}
+    if lane == 'validation' and previous.get('state') not in (
+            None, 'CHECKING_PUBLIC_SOURCE', 'VALIDATOR_UNAVAILABLE', 'PUBLIC_VALIDATION_HELD'):
+        return None
+    if lane == 'validation' and previous.get('state') == 'PUBLIC_VALIDATION_HELD' and not previous.get('transport_retryable'):
+        return None
     if ordinary:
         from stale_wrapper_candidate import recover
-        refreshed = recover(coordinator, project, task_id, request, folder, previous)
-        if refreshed is not None:
-            return refreshed
+        if lane != 'validation':
+            refreshed = recover(coordinator, project, task_id, request, folder, previous)
+            if refreshed is not None:
+                return refreshed
+        if (lane == 'engineering' and previous.get('state') != 'LIVE_QUALIFIED'
+                and not previous.get('candidate_mismatch') and not feedback_hold(task_id, request, folder, previous)):
+            return None
         if previous.get('state') == 'VALIDATOR_UNAVAILABLE':
             from sheet_wrapper_auto_qualification import provider_allows_request
             from sheet_wrapper_rows import read_workflow_requests
@@ -294,7 +342,27 @@ def _check_task(coordinator, project, task_id, request, *, pilot_request, ordina
     if folder.exists():
         if previous.get('state') in (None, 'CHECKING_PUBLIC_SOURCE'):
             previous = _restore_check(folder, task_id, request)
-            _write_json(status, previous)
+            if lane == 'validation' and previous['state'] != 'LIVE_QUALIFIED':
+                # A prior process may have been stopped mid-freeze or during
+                # the witness. Preserve all evidence before rechecking.
+                observation = folder / 'validation-observation.json'
+                if observation.exists():
+                    from sheet_wrapper_auto_qualification import read_pilot_approval
+                    saved = _read_json(observation)
+                    approval = read_pilot_approval(project, saved['manifest'], saved['report'], request, pilot_request=request)
+                    if approval:
+                        with validation.commit_fence():
+                            _write_json(folder / 'manifest.json', saved['manifest'])
+                            _write_json(folder / 'public-validation.json', saved['report'])
+                        previous = _restore_check(folder, task_id, request)
+                if previous['state'] != 'LIVE_QUALIFIED':
+                    with validation.commit_fence():
+                        folder.rename(folder.with_name('interrupted-' + folder.name + '-' + uuid4().hex))
+                    return {'state': 'ORDINARY_VALIDATION_REQUEUED', 'task_id': task_id}
+            with validation.commit_fence():
+                _write_json(status, previous)
+            if lane == 'validation':
+                return previous
         if ordinary and previous.get('transport_retryable') is True:
             from sheet_wrapper_auto_qualification import provider_allows_request
 
@@ -320,7 +388,7 @@ def _check_task(coordinator, project, task_id, request, *, pilot_request, ordina
                 previous = dict(previous, feedback_checked=True, correction=result)
             _write_json(status,previous)
             return result if previous.get('correction') else previous
-        if previous.get('state') == 'LIVE_QUALIFIED':
+        if previous.get('state') == 'LIVE_QUALIFIED' and lane != 'validation':
             from sheet_wrapper_activation import continue_if_admitted
             if ordinary and previous.get('activation_retry_after', 0) > time.time():
                 result = None

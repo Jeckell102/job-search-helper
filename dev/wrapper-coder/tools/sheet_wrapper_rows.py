@@ -1,6 +1,7 @@
 """Read fresh ordinary-scrape repair requests from the working Companies tab."""
 
 from collections import Counter
+import json
 from pathlib import Path
 import sqlite3
 from contextlib import closing
@@ -9,7 +10,7 @@ from job_search_helper import cli
 from job_search_helper.company_events import canonical_company_fact, source_revision
 from job_search_helper.engine import State
 from job_search_helper.sheet_profile import profile_schemas
-from job_search_helper.wrapper_handoff import CYCLE_ID, wrapper_marker, wrapper_request_facts
+from job_search_helper.wrapper_handoff import CYCLE_ID, _ordinary_failure_request, wrapper_marker, wrapper_request_facts
 
 
 def _request_for_company(company, state, cycles, local):
@@ -44,24 +45,73 @@ def _request_for_company(company, state, cycles, local):
             'official_careers_url': fact['official_careers_url']}
 
 
-def _local_candidates(local, state, *, already_handled=None, requests=None):
+def _indexed_inflight(company, state, cycles):
+    """Read a producer-stamped failure before its local publication plan has finished."""
+    from job_search_helper.wrapper_handoff import _matched_observation
+
+    cid, cycle_id = company.get('Company ID'), company.get('Active Cycle ID')
+    if (not isinstance(cycle_id, str) or not CYCLE_ID.fullmatch(cycle_id)
+            or company.get('Claimed By') or company.get('Claim Token')
+            or company.get('Scan State') == 'Blocked / Manual Review'):
+        return None
+    rows = state.connection.execute("""SELECT observation_sha256,request FROM ordinary_wrapper_requests
+        WHERE cycle_id=? AND company_id=?""", (cycle_id, cid)).fetchall()
+    if not rows:
+        return None
+    if cycle_id not in cycles:
+        cycles[cycle_id] = state.cycle(cycle_id)
+    cycle = cycles[cycle_id]
+    item = (cycle or {}).get('companies', {}).get(cid, {})
+    if (not cycle or cycle.get('id') != cycle_id or cycle.get('status') != 'In Progress'
+            or item.get('stage') not in ('queued', 'inventory')):
+        return None
+    stamp = item.get('wrapper_observation_sha256')
+    matches = [json.loads(raw) for digest, raw in rows if digest == stamp]
+    if len(matches) != 1:
+        return None
+    path = Path(state.path).resolve().with_name('inventories.sqlite3')
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as inbox:
+        result = inbox.execute('SELECT payload,blocked FROM inventories WHERE cycle=? AND company=?',
+                               (cycle_id, cid)).fetchone()
+    if not result or result[1]:
+        return None
+    facts = _matched_observation(cycle, company, item, json.loads(result[0]))
+    identity = canonical_company_fact(company)
+    if facts != matches[0] or not identity['eligible']:
+        return None
+    return {**facts, 'company': company['Company'], 'ats_source': identity['ats_source'],
+            'official_careers_url': identity['official_careers_url']}
+
+
+def _local_candidates(local, state, *, already_handled=None, requests=None, observations=None, engineering=False):
     candidates = {}
     cycles = {}
     rows = local.read('Companies')
     ids = Counter(str(row.get('Company ID', '')).strip().casefold() for row in rows)
+    indexed = engineering and state.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ordinary_wrapper_requests'"
+    ).fetchone()
     for row in rows:
         company_id = str(row.get('Company ID', '')).strip()
         if (not company_id or ids[company_id.casefold()] != 1
-                or not str(row.get('Next Action', '')).startswith('Needs wrapper [')):
+                or requests is not None and (company_id, row.get('Active Cycle ID')) not in requests and company_id not in requests):
             continue
-        request = _request_for_company(row, state, cycles, local)
+        marker = str(row.get('Next Action', '')).startswith('Needs wrapper [')
+        request = _indexed_inflight(row, state, cycles) if indexed else None
+        if not request and marker:
+            request = _request_for_company(row, state, cycles, local)
         if not request:
             continue
+        if engineering:
+            from job_search_helper.ordinary_wrapper_queue import FIELDS
+            if not _ordinary_failure_request({key: request[key] for key in FIELDS}):
+                continue
         if requests is not None:
             owner = requests.get((company_id, request['cycle_id']), requests.get(company_id))
             if owner is None or any(request.get(key) != value for key, value in owner.items()):
                 continue
-            cycle = cycles[owner['cycle_id']]
+        if requests is not None or observations is not None:
+            cycle = cycles[request['cycle_id']]
             item = cycle['companies'][company_id]
             from job_search_helper.ats import validate_outcome_failure
 
@@ -69,6 +119,8 @@ def _local_candidates(local, state, *, already_handled=None, requests=None):
             if observed is None:
                 continue
             request['observed_failure'] = observed
+            if observations is not None:
+                observations[company_id] = item['wrapper_observation_sha256']
         if not (already_handled and already_handled(request)):
             candidates[company_id] = request
     return candidates
@@ -98,7 +150,15 @@ def pending_sheet_requests(local, state, open_remote, *, already_handled=None):
     return result
 
 
+def read_engineering_requests(requests, *, already_handled=None):
+    return _read_requests(requests, already_handled=already_handled, engineering=True)
+
+
 def read_workflow_requests(requests, *, already_handled=None):
+    return _read_requests(requests, already_handled=already_handled, engineering=False)
+
+
+def _read_requests(requests, *, already_handled, engineering):
     """Resolve only locally sealed failures belonging to the admitted ordinary workflow."""
     from job_search_helper.runner import _load_environment
     if not requests:
@@ -112,7 +172,7 @@ def read_workflow_requests(requests, *, already_handled=None):
     if cli.storage_backend() != 'sqlite':
         return []
     with closing(cli.get_repository(write=False)) as local, closing(State(cli.state_path(), readonly=True)) as state:
-        return list(_local_candidates(local, state, already_handled=already_handled, requests=admitted).values())
+        return list(_local_candidates(local, state, already_handled=already_handled, requests=admitted, engineering=engineering).values())
 
 
 def read_wrapper_requests(*, already_handled=None):

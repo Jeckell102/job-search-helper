@@ -17,17 +17,19 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Lock, get_ident
+from threading import Event, Lock, get_ident
 from urllib.parse import urlencode, urlsplit
 
-from .ats import Inventory, fetch_inventory, resolve_board, lever_location_scope
+from .ats import (Inventory, fetch_inventory, resolve_board, lever_location_scope,
+                  validate_outcome_failure)
 from .batching import PlanningRepository, PendingState
+from .cooperative_fetch import CooperativeFetchWork
 from .core import (FIT_LABELS, POLICY_VERSION, canonicalize_url, changed_fields,
                    job_key, material_hash, pack_snapshot,
                    plain_text, reconsiderations, unpack_snapshot, validate_decision)
 from .dashboard import TerminalDashboard
 from .efficiency import classify_title, strip_job_boilerplate
-from .screening import screen_posting
+from .screening import Screening, screen_posting
 
 
 def now() -> str:
@@ -82,6 +84,8 @@ def _compact_evaluation_history(snapshot: dict) -> None:
 
 
 def inventory_payload(inventory, company):
+    # This payload is part of the F6 durable inbox/receipt contract.  M3
+    # provenance belongs in the saved cycle item, never in these bytes.
     return {"jobs": inventory.jobs, "inventory_status": inventory.status,
             "reason": inventory.reason, "source_url": inventory.source_url, "ats": inventory.ats,
             "browser_pending_urls": inventory.browser_pending_urls,
@@ -90,13 +94,17 @@ def inventory_payload(inventory, company):
 
 
 class State:
-    def __init__(self, db_path=":memory:", readonly=False):
+    def __init__(self, db_path=":memory:", readonly=False, *, immutable=False):
         self.readonly = readonly
         self.path = str(db_path)
         self.checkpoint_seconds = 0.0
         self.checkpoint_bytes = 0
+        if immutable and not readonly:
+            raise ValueError('An immutable State database must be opened read-only.')
         if readonly:
             uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+            if immutable:
+                uri += '&immutable=1'
             self.connection = sqlite3.connect(uri, uri=True, timeout=5)
             self.connection.execute("PRAGMA busy_timeout=5000")
         else:
@@ -109,6 +117,8 @@ class State:
             with self.connection:
                 self.connection.execute("CREATE TABLE IF NOT EXISTS cycles (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
                 self.connection.execute("CREATE TABLE IF NOT EXISTS reviews (cycle TEXT, key TEXT, data TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(cycle,key))")
+                from .ordinary_wrapper_queue import install
+                install(self.connection)
             if self.path != ":memory:":
                 Path(db_path).chmod(0o600)
 
@@ -127,7 +137,7 @@ class State:
     def cycles(self):
         return [json.loads(row[0]) for row in self.connection.execute("SELECT data FROM cycles ORDER BY rowid")]
 
-    def save_cycle(self, cycle):
+    def save_cycle(self, cycle, *, wrapper_request=None):
         # Large inventories live in the durable inbox, separately from compact
         # control checkpoints so saving progress does not rewrite descriptions.
         started = time.monotonic()
@@ -138,8 +148,22 @@ class State:
         with self.connection:
             self.connection.execute("INSERT INTO cycles VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                                     (stored["id"], encoded))
+            if wrapper_request is not None:
+                from .ordinary_wrapper_queue import record
+                item = stored['companies'][wrapper_request['company_id']]
+                if wrapper_request['cycle_id'] != stored['id']:
+                    raise ValueError('Wrapper observation belongs to a different cycle.')
+                record(self.connection, wrapper_request, item['wrapper_observation_sha256'])
         self.checkpoint_seconds += time.monotonic() - started
         self.checkpoint_bytes += len(encoded.encode("utf-8"))
+
+    def source_configuration_evidence(self, cycle_id, company_id):
+        """Bound read-only descriptor used only by a repository at construction."""
+        cycle = self.cycle(cycle_id)
+        item = cycle.get('companies', {}).get(company_id) if isinstance(cycle, dict) else None
+        if not isinstance(cycle, dict) or not isinstance(item, dict):
+            return None
+        return copy.deepcopy(cycle), copy.deepcopy(item)
 
     def purge_reviews(self):
         if self.readonly:
@@ -195,9 +219,11 @@ def _fetch_pool(workers):
 
 class Engine:
     def __init__(self, repo, state, dry_run=False, fetcher=fetch_inventory, batch_size=DEFAULT_BATCH_SIZE,
-                 checkpoint_hook=None, error_log_path=DEFAULT_ERROR_LOG, inbox=None):
+                 checkpoint_hook=None, error_log_path=DEFAULT_ERROR_LOG, inbox=None,
+                 runtime_binding=None):
         self.repo, self.state, self.dry_run, self.fetcher = repo, state, dry_run, fetcher
         self.inbox = inbox
+        self.runtime_binding = copy.deepcopy(runtime_binding)
         self.performance = {"staging_seconds": 0.0, "checkpoint_seconds": 0.0}
         self.checkpoint_hook = checkpoint_hook
         self.error_log_path = Path(error_log_path) if error_log_path else None
@@ -323,6 +349,230 @@ class Engine:
         if canonicalize_url(before.get("Official Careers URL", "")) != canonicalize_url(after.get("Official Careers URL", "")):
             raise ValueError("Company careers board changed during the run; saved inventory needs explicit reconciliation")
 
+    @staticmethod
+    def _source_guard(company, frozen_revision):
+        """Return an ephemeral commit guard for source-derived work.
+
+        The guard deliberately never enters an inbox plan or publication
+        receipt: it is reconstructed from a fresh Company row for this one
+        commit attempt and makes a changed source fail preflight.
+        """
+        from .company_events import canonical_company_fact, source_revision
+        if not isinstance(frozen_revision, str) or not frozen_revision:
+            raise ValueError("Missing frozen Company source revision; saved work is held for reconciliation")
+        fact = canonical_company_fact(company)
+        if not fact["eligible"]:
+            raise ValueError("Company source is no longer eligible; saved work is held for reconciliation")
+        if company.get("Claimed By") or company.get("Claim Token"):
+            raise ValueError("Company has an external claim; saved work is held for reconciliation")
+        if source_revision(company) != frozen_revision:
+            raise ValueError("Company source revision changed; saved work is held for reconciliation")
+        return {"tab": "Companies", "identity": {"Company ID": fact["company_id"]},
+                "values": {}, "expected": {
+                    "Company Status": company.get("Company Status", ""),
+                    "Official Careers URL": company.get("Official Careers URL", ""),
+                    "ATS / Source": company.get("ATS / Source", ""),
+                }}
+
+    def _admit_source_fact(self, item, company):
+        """Durably bind the whole canonical Company source at admission.
+
+        ``outcome_source_revision`` fences normal commits.  The fact is kept
+        alongside it (never in the F6 payload or frozen plan) so a lost
+        response may prove that only the scanner's own planned source update
+        occurred before its receipt is reconciled.
+        """
+        from .company_events import canonical_company_fact, source_revision
+        fact = canonical_company_fact(company)
+        if not fact['eligible']:
+            raise ValueError('Company source is not eligible for automatic scanning')
+        if company.get('Claimed By') or company.get('Claim Token'):
+            raise ValueError('Company has an external claim')
+        revision = source_revision(company)
+        # Admission is freeze-once.  A checkpoint that already records the
+        # source fact never re-resolves a missing configuration snapshot.
+        if 'outcome_source_revision' in item or 'outcome_source_fact' in item:
+            if 'installed_source_configuration' in item:
+                from .source_configuration_snapshot import validate_installed_source_configuration
+                if (item.get('outcome_source_revision') != revision
+                        or item.get('outcome_source_fact') != fact):
+                    raise ValueError('Company source revision changed; saved work is held for reconciliation')
+                if validate_installed_source_configuration(item['installed_source_configuration']) is None:
+                    raise ValueError('Frozen installed source configuration is malformed')
+            else:
+                # Preserve the established retry behavior for cycles without
+                # installed-capability evidence.  The scanner may have filled
+                # ATS / Source from its own confirmed inventory.  Refresh the
+                # ordinary source fence, but never reconstruct the missing
+                # configuration snapshot after a crash or legacy admission.
+                item['outcome_source_revision'] = revision
+                item['outcome_source_fact'] = fact
+            return
+        item['outcome_source_revision'] = revision
+        item['outcome_source_fact'] = fact
+        # This is cycle-only admission evidence.  It is never carried through
+        # Inventory/F6 worker or publication payloads, and a lost checkpoint
+        # deliberately degrades to no installed-capability evidence.
+        item.pop('installed_source_configuration', None)
+        from .source_configuration_snapshot import (resolve_installed_source_configuration,
+                                                    _resolve_authoritative_installed_source_configuration,
+                                                    validate_installed_source_configuration)
+        try:
+            candidate = validate_installed_source_configuration(
+                resolve_installed_source_configuration(self.repo, fact['company_id']))
+            authoritative = validate_installed_source_configuration(
+                _resolve_authoritative_installed_source_configuration(self.repo, fact['company_id']))
+        except (AttributeError, OSError, TypeError, ValueError):
+            candidate = authoritative = None
+        snapshot = authoritative if candidate is not None and candidate == authoritative else None
+        if (snapshot is not None
+                and snapshot['schema'] == 'installed-source-configuration-v1'
+                and snapshot['company_id'] == fact['company_id']
+                and snapshot['source_revision'] == revision
+                and snapshot['company'] == str(company.get('Company', '')).strip()
+                and snapshot['official_careers_url'] == fact['official_careers_url']
+                and snapshot['ats_source'] == fact['ats_source']):
+                item['installed_source_configuration'] = copy.deepcopy(snapshot)
+
+    def _accept_source_configuration_defect_evidence(self, cycle_id, company_id, fact_id):
+        """Atomically checkpoint one already-produced, closed F5 evidence group.
+
+        There intentionally is no production caller in Slice B.  This narrow
+        seam is for the later authorized immutable F5 verifier; it never
+        fetches, parses a reason, or accepts a worker/coordinator sidecar.
+        """
+        if (not isinstance(cycle_id, str) or not cycle_id
+                or not isinstance(company_id, str) or not company_id
+                or not isinstance(fact_id, str) or not fact_id):
+            raise ValueError('Source-configuration evidence identifiers are required')
+        cycle = self.state.cycle(cycle_id)
+        if not isinstance(cycle, dict) or not isinstance(cycle.get('companies'), dict):
+            raise ValueError('Source-configuration evidence cycle is unavailable')
+        item = cycle['companies'].get(company_id)
+        from .source_configuration_snapshot import mapping_fact_by_id
+        machine_fact = mapping_fact_by_id(cycle_id, company_id, fact_id)
+        if not isinstance(item, dict) or machine_fact is None:
+            raise ValueError('Source-configuration evidence is not durably owned')
+        return self._accept_source_configuration_defect_evidence_loaded(cycle, item, machine_fact)
+
+    def _accept_source_configuration_defect_evidence_loaded(self, cycle, item, machine_fact):
+        """Internal implementation over a cycle/fact loaded by the stable-ID seam."""
+        from .company_events import canonical_company_fact
+        from .source_configuration_snapshot import (
+            _resolve_authoritative_installed_source_configuration,
+            qualification_for_snapshot, validate_installed_source_configuration,
+            validate_mapping_divergence_fact, validate_source_configuration_defect,
+            validate_source_configuration_qualification_evidence)
+        if (not isinstance(cycle, dict) or not isinstance(item, dict)
+                or not isinstance(cycle.get('id'), str) or not cycle['id']
+                or cycle.get('company_event') is not None
+                or not isinstance(cycle.get('companies'), dict)):
+            raise ValueError('Source-configuration evidence requires an ordinary saved cycle')
+        company_id = item.get('outcome_source_fact', {}).get('company_id') if isinstance(item.get('outcome_source_fact'), dict) else None
+        if not isinstance(company_id, str) or cycle['companies'].get(company_id) is not item:
+            raise ValueError('Source-configuration evidence owner is not exact')
+        frozen_fact = item.get('outcome_source_fact')
+        frozen_revision = item.get('outcome_source_revision')
+        frozen_snapshot = validate_installed_source_configuration(item.get('installed_source_configuration'))
+        if (not isinstance(frozen_fact, dict) or frozen_fact.get('company_id') != company_id
+                or not isinstance(frozen_revision, str) or not frozen_revision
+                or frozen_snapshot is None or frozen_snapshot.get('company_id') != company_id
+                or frozen_snapshot.get('source_revision') != frozen_revision):
+            raise ValueError('Source-configuration evidence has no frozen admission')
+        rows = [row for row in self._company_rows()
+                if isinstance(row, dict) and str(row.get('Company ID', '')).strip() == company_id]
+        if len(rows) != 1 or canonical_company_fact(rows[0]) != frozen_fact:
+            raise ValueError('Company source changed before configuration qualification')
+        current = validate_installed_source_configuration(
+            _resolve_authoritative_installed_source_configuration(self.repo, company_id))
+        if current != frozen_snapshot:
+            raise ValueError('Installed source configuration changed before qualification')
+        fact = validate_mapping_divergence_fact(machine_fact, cycle_id=cycle['id'], snapshot=frozen_snapshot)
+        qualified = qualification_for_snapshot(frozen_snapshot)
+        if fact is None or qualified is None:
+            raise ValueError('No exact held source-configuration qualification exists')
+        sidecar = validate_source_configuration_defect({
+            'schema': 'source-configuration-defect-v1',
+            'capability_id': frozen_snapshot['capability_id'],
+            'capability_digest': frozen_snapshot['capability_digest'],
+            'mapping_digest': frozen_snapshot['mapping_digest'],
+            'configuration_digest': frozen_snapshot['configuration_digest'],
+            'category': 'same_provider_source_mapping',
+            'evidence_code': 'rippling_verified_mapping_divergence',
+        }, snapshot=frozen_snapshot)
+        evidence = validate_source_configuration_qualification_evidence({
+            'schema': 'source-configuration-qualification-evidence-v1',
+            'matrix_digest': qualified['matrix_digest'],
+            'qualification': qualified['qualification'],
+        }, snapshot=frozen_snapshot)
+        if sidecar is None or evidence is None:
+            raise ValueError('Source-configuration evidence failed sealed validation')
+        # Build on a detached checkpoint.  A save failure must not leave a
+        # partial group in the caller's in-memory cycle to leak through a
+        # later unrelated checkpoint.
+        checkpoint = copy.deepcopy(cycle)
+        saved_item = checkpoint['companies'][company_id]
+        saved_item['source_configuration_mapping_fact'] = fact
+        saved_item['source_configuration_defect'] = sidecar
+        saved_item['source_configuration_qualification_evidence'] = evidence
+        self.state.save_cycle(checkpoint)
+        item['source_configuration_mapping_fact'] = fact
+        item['source_configuration_defect'] = sidecar
+        item['source_configuration_qualification_evidence'] = evidence
+
+    def _fresh_source_guard(self, company_id, frozen_revision):
+        matches = [row for row in self._company_rows() if row.get("Company ID") == company_id]
+        if len(matches) != 1:
+            raise ValueError("Company was removed or its identity is ambiguous; saved work is held for reconciliation")
+        return self._source_guard(matches[0], frozen_revision), matches[0]
+
+    @staticmethod
+    def _validate_company_event_start_admission(request, company_ids, rows):
+        """Fail closed before an event-bound request can create a cycle.
+
+        This is deliberately a direct-call boundary as well as a companion to
+        scan_request._read_request: no caller may turn an event into scope
+        membership without proving its immutable request/event/current-Company
+        binding first.
+        """
+        if not isinstance(request, dict):
+            return
+        if request.get('company_event') is None:
+            if isinstance(request.get('request_id'), str) and request['request_id'].startswith('company-event:'):
+                raise ValueError('Company-event request admission is invalid; request is held unchanged.')
+            return
+        event = request.get('company_event')
+        if (request.get('mode') != 'company-only'
+                or not isinstance(company_ids, (list, tuple)) or len(company_ids) != 1
+                or not isinstance(company_ids[0], str) or not company_ids[0].strip()
+                or request.get('company_ids') != [company_ids[0]]
+                or request.get('repair_retry') is not None
+                or request.get('operator_request') is not None
+                or not isinstance(event, dict)
+                or set(event) != {'schema', 'event_id', 'company_id', 'revision', 'source_revision'}
+                or event.get('schema') != 'company-event-scan-request-v1'
+                or not isinstance(event.get('event_id'), str) or not event['event_id'].strip()
+                or not isinstance(event.get('company_id'), str) or not event['company_id'].strip()
+                or type(event.get('revision')) is not int or event['revision'] < 1
+                or not isinstance(event.get('source_revision'), str) or not event['source_revision'].strip()
+                or request.get('request_id') != 'company-event:' + event['event_id']
+                or request.get('source_revision') != event['source_revision']
+                or company_ids[0] != event['company_id']):
+            raise ValueError('Company-event request admission is invalid; request is held unchanged.')
+        matches = [row for row in rows if row.get('Company ID') == event['company_id']]
+        if len(matches) != 1:
+            raise ValueError('Company-event request admission is held: current Company identity is missing or ambiguous.')
+        from .company_events import canonical_company_fact, source_revision
+        company = matches[0]
+        try:
+            fact = canonical_company_fact(company)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Company-event request admission is held: current Company is invalid.') from exc
+        if not fact['eligible'] or company.get('Claimed By') or company.get('Claim Token'):
+            raise ValueError('Company-event request admission is held: current Company is ineligible or claimed.')
+        if source_revision(company) != event['source_revision']:
+            raise ValueError('Company-event request admission is held: current Company source revision changed.')
+
     def _stage_inventory(self, cycle, company, item, planner, progress_hook=None, status_hook=None):
         jobs = item.get("jobs", [])
         start = item.get("next_job_index", 0)
@@ -411,14 +661,19 @@ class Engine:
                       "append_notes": {"Notes": "Date Added populated on first helper detection; original entry date was not recorded."} if not company.get("Date Added") else {}})
         company.update(values)
 
-    def start_cycle(self, company_ids=None, *, new_scan_request=None):
+    def start_cycle(self, company_ids=None, *, new_scan_request=None, selected_retry_reservation=None):
         from .scan_request import superseded_cycle_ids
+        from .retained_cycle_retirement_control import verified_retired_cycle_ids
         self.repo.validate_schema()
         local_cycles = self.state.cycles()
+        retired = verified_retired_cycle_ids(self.state)
         superseded = superseded_cycle_ids(local_cycles)
-        unfinished_local = [c['id'] for c in local_cycles if c['id'] not in superseded
+        unfinished_local = [c['id'] for c in local_cycles if c['id'] not in retired and c['id'] not in superseded
                             and c['status'] not in {'Complete', 'Complete with exceptions'}]
-        if unfinished_local and new_scan_request is None:
+        # A company-only request must wait for the existing cycle; it may never
+        # supersede work merely because it arrived through the request file.
+        may_supersede = bool(new_scan_request and new_scan_request.get('mode') == 'fresh-full-scan')
+        if unfinished_local and not may_supersede:
             raise ValueError("An unfinished local cycle exists. Resume it before starting another.")
         # Also reject a remote unfinished cycle after a local cache loss.
         if hasattr(self.repo, "read_columns"):
@@ -428,35 +683,100 @@ class Engine:
         else:
             remote_cycles = self.repo.read("Scan Cycles")
         superseded |= superseded_cycle_ids(remote_cycles)
-        unfinished_remote = [r['Cycle ID'] for r in remote_cycles if r.get('Cycle ID') not in superseded
+        unfinished_remote = [r['Cycle ID'] for r in remote_cycles if r.get('Cycle ID') not in retired and r.get('Cycle ID') not in superseded
                              and r.get('Cycle Status') not in {'Complete', 'Complete with exceptions', '', None}]
-        if unfinished_remote and new_scan_request is None:
+        if unfinished_remote and not may_supersede:
             raise ValueError("An unfinished workbook cycle exists. Resume its Cycle ID.")
         rows = self._company_rows()
-        selected = set(company_ids or [])
-        if selected and selected - {r.get("Company ID") for r in rows}:
+        # None alone means all companies. An empty scoped request must fail,
+        # never silently become an all-company run.
+        selected = None if company_ids is None else set(company_ids)
+        if selected is not None and not selected:
+            raise ValueError("Company-only cycle requires at least one Company ID")
+        if selected is not None and selected - {r.get("Company ID") for r in rows}:
             raise ValueError("Unknown Company ID in requested scope")
         scope = {}
         for company in rows:
-            if selected and company.get("Company ID") not in selected:
+            if selected is not None and company.get("Company ID") not in selected:
                 continue
             if str(company.get("Company Status", "Active")).strip().casefold() in {"pause", "paused", "remove"}:
                 continue
             if not company.get("Company ID"):
                 # New intake: date is first detection, not a fabricated entry date.
                 self._assign_company_id(company)
-            scope[company["Company ID"]] = {"company": company["Company"], "stage": "queued"}
+            # Preserve the established queue/status behavior for legacy rows
+            # that do not yet have a careers URL.  They receive no source
+            # fence and therefore cannot publish source-derived work.  Rows
+            # that do provide a source must pass the full admission guard.
+            if company.get('Claimed By') or company.get('Claim Token'):
+                continue
+            admitted = {}
+            if str(company.get('Official Careers URL') or '').strip():
+                try:
+                    self._admit_source_fact(admitted, company)
+                except ValueError:
+                    continue
+            scope[company["Company ID"]] = {
+                "company": company["Company"], "stage": "queued",
+                **{key: admitted[key] for key in (
+                    'outcome_source_revision', 'outcome_source_fact',
+                    'installed_source_configuration') if key in admitted},
+            }
         if not scope:
             raise ValueError("No active companies selected")
         cycle = {"id": "CYC-" + uuid.uuid4().hex[:12].upper(), "started_at": now(), "status": "In Progress",
-                 "all": not bool(selected), "companies": scope}
+                 "all": selected is None, "companies": scope}
+        if self.runtime_binding is not None:
+            cycle["runtime_binding"] = copy.deepcopy(self.runtime_binding)
         if new_scan_request is not None:
             last = set(new_scan_request.get('start_last', []))
             cycle['companies'] = dict(sorted(scope.items(), key=lambda pair: pair[0] in last))
             cycle.update(start_request_id=new_scan_request['request_id'],
                          supersedes=sorted(set(unfinished_local + unfinished_remote)),
                          start_last=list(new_scan_request.get('start_last', [])),
-                         comparison_baseline_id=new_scan_request.get('comparison_baseline_id'))
+                         comparison_baseline_id=new_scan_request.get('comparison_baseline_id'),
+                         request_fingerprint=new_scan_request.get('request_fingerprint'))
+            if new_scan_request.get('company_event') is not None:
+                cycle['company_event'] = dict(new_scan_request['company_event'])
+            if new_scan_request.get('repair_retry') is not None:
+                from .company_events import source_revision
+                from .repair_retry import validate_retry_request
+                retry = validate_retry_request(new_scan_request, list(company_ids or ()))
+                company = next(row for row in rows if row.get('Company ID') == retry['company_id'])
+                if source_revision(company) != retry['source_revision']:
+                    raise ValueError('Repair retry source revision is stale; refusing to start a cycle.')
+                cycle['repair_retry'] = retry
+            if new_scan_request.get('operator_request') is not None:
+                from .company_events import source_revision
+                operator = new_scan_request['operator_request']
+                if (not isinstance(operator, dict)
+                        or operator.get('schema') != 'operator-company-scan-request-v1'
+                        or operator.get('request_id') != new_scan_request.get('request_id')
+                        or operator.get('company_id') not in set(company_ids or ())
+                        or operator.get('source_revision') != new_scan_request.get('source_revision')):
+                    raise ValueError('Operator company request is not bound to this cycle scope.')
+                company = next(row for row in rows if row.get('Company ID') == operator['company_id'])
+                if source_revision(company) != operator['source_revision']:
+                    raise ValueError('Operator company request source revision is stale; refusing to start a cycle.')
+                cycle['operator_request'] = dict(operator)
+            if new_scan_request.get('temporary_retry') is not None:
+                from .company_events import current_company_source_revision
+                from .temporary_retry import is_temporary_retry_request
+                retry = new_scan_request['temporary_retry']
+                if (not is_temporary_retry_request(new_scan_request)
+                        or current_company_source_revision(self.repo, retry['company_id']) != retry['source_revision']):
+                    raise ValueError('Temporary retry source revision is stale; refusing to start a cycle.')
+                company = next(row for row in rows if row.get('Company ID') == retry['company_id'])
+                if company.get('Claimed By') or company.get('Claim Token'):
+                    raise ValueError('Temporary retry Company is claimed; refusing to start a cycle.')
+                cycle['temporary_retry'] = dict(retry)
+        if selected_retry_reservation is not None:
+            if (not isinstance(selected_retry_reservation, str)
+                    or re.fullmatch(r'[0-9a-f]{64}', selected_retry_reservation) is None
+                    or 'temporary_retry' not in cycle or len(cycle['companies']) != 1
+                    or not isinstance(cycle.get('runtime_binding'), dict)):
+                raise ValueError('Selected retry start requires one pinned reservation.')
+            cycle['selected_retry_reservation_sha256'] = selected_retry_reservation
         self.state.save_cycle(cycle)
         self._sync_cycle(cycle)
         # Persist membership before fetching; reconstructible if local cache is lost.
@@ -476,7 +796,9 @@ class Engine:
             self._commit(*membership)
         return cycle["id"]
 
-    def _recover(self, cycle_id):
+    def _recover(self, cycle_id, *, persist=True, sync_only=False):
+        from .retained_cycle_retirement_control import assert_cycle_not_retired
+        assert_cycle_not_retired(self.state, cycle_id)
         matches = [r for r in self.repo.read("Scan Cycles") if r.get("Cycle ID") == cycle_id]
         if len(matches) != 1:
             raise ValueError("Unknown/ambiguous cycle ID. Start a cycle explicitly.")
@@ -498,15 +820,80 @@ class Engine:
                 scope[cid] = {"company": by_id[cid]["Company"], "stage": "queued"}
         cycle = {"id": cycle_id, "started_at": row.get("Started At") or now(), "status": row.get("Cycle Status"),
                  "all": bool(control.get("all", False)), "companies": scope}
-        cycle.update({key: control[key] for key in ('start_request_id', 'supersedes', 'start_last', 'comparison_baseline_id')
+        cycle.update({key: control[key] for key in ('start_request_id', 'supersedes', 'start_last', 'comparison_baseline_id', 'request_fingerprint', 'company_event', 'operator_request', 'repair_retry', 'temporary_retry', 'recovery_pause', 'runtime_binding', 'selected_retry_reservation_sha256')
                       if key in control})
+        if cycle.get('repair_retry') is not None:
+            from .repair_retry import validate_retry_request
+            request = {'repair_retry': cycle['repair_retry'],
+                       'request_id': cycle.get('start_request_id'),
+                       'source_revision': cycle['repair_retry'].get('source_revision')}
+            cycle['repair_retry'] = validate_retry_request(request, list(scope))
+        self._assert_repair_retry_release(cycle)
         last = set(cycle.get('start_last', []))
         if last:
             cycle['companies'] = dict(sorted(scope.items(), key=lambda pair: pair[0] in last))
         if not scope and cycle["status"] not in {"Complete", "Complete with exceptions"}:
             raise ValueError("Cannot reconstruct cycle scope; restore the local state backup")
-        self.state.save_cycle(cycle)
+        self.check_admitted_cycle(cycle, sync_only=sync_only)
+        if persist:
+            self.state.save_cycle(cycle)
         return cycle
+
+    def assert_runtime_binding(self, cycle_id, *, sync_only=False):
+        """Hold an attempt rather than continue it on a different runtime."""
+        cycle = self.state.cycle(cycle_id)
+        if not cycle:
+            raise ValueError("Runtime binding requires an exact saved cycle")
+        return self._check_runtime_binding(cycle, sync_only=sync_only)
+
+    def _check_runtime_binding(self, cycle, *, sync_only=False):
+        return self.validate_cycle_runtime_binding(cycle, self.runtime_binding, sync_only=sync_only)
+
+    def check_admitted_cycle(self, cycle, *, sync_only=False):
+        from .retained_cycle_retirement_control import assert_cycle_not_retired
+        if not isinstance(cycle, dict) or not isinstance(cycle.get('id'), str):
+            raise ValueError('Cycle admission requires an exact saved cycle identity.')
+        assert_cycle_not_retired(self.state, cycle['id'])
+        if 'selected_retry_reservation_sha256' in cycle:
+            raise ValueError('Selected retry requires its dedicated execution and publication path.')
+        if self.runtime_binding is not None or 'runtime_binding' in cycle:
+            self._check_runtime_binding(cycle, sync_only=sync_only)
+
+    @staticmethod
+    def validate_cycle_runtime_binding(cycle, runtime_binding, *, sync_only=False):
+        """One policy for preflight and execution in every admitted scan route."""
+        if runtime_binding is None:
+            raise ValueError("Scraper runtime admission identity is unavailable")
+        if (sync_only and "runtime_binding" not in cycle
+                and runtime_binding["state"] == "NO_RELEASE"
+                and "repair_retry" not in cycle):
+            # A pre-upgrade inventory may still be processed without a fetch
+            # before any integration release is installed. Preserve its
+            # original provenance and never assign a retroactive runtime pin.
+            return None
+        if cycle.get("runtime_binding") != runtime_binding:
+            raise ValueError(
+                "Saved cycle runtime differs from this admitted worker; keeping "
+                "the cycle and saved work on hold."
+            )
+        return copy.deepcopy(runtime_binding)
+
+    def _assert_repair_retry_release(self, cycle):
+        """Fail closed before a retry cycle can fetch or change saved work.
+
+        A retry cycle retains its full release pin both in the local
+        checkpoint and in the remote Scan Cycles Notes.  Every resume path
+        must re-check that pin because a later activation or rollback may have
+        happened after the cycle was first admitted.  This check deliberately
+        precedes all retry-state rewrites, inbox acknowledgements, fetches,
+        and workbook writes.
+        """
+        retry = cycle.get("repair_retry")
+        if retry is None:
+            return
+        from .integration_release import assert_active_release_binding
+        binding = retry.get("release") if isinstance(retry, dict) else None
+        assert_active_release_binding(Path(self.state.path).parent, binding)
 
     def _sync_cycle(self, cycle):
         stages = [value["stage"] for value in cycle["companies"].values()]
@@ -525,7 +912,7 @@ class Engine:
                   "Companies Partial": partial, "Companies Blocked": blocked, "Companies Remaining": remaining,
                   "Last Checkpoint At": now(), "Notes": json.dumps({"all": cycle["all"], "company_ids": list(cycle["companies"]),
                     "helper_version": 1, "mode": "single writer; no model calls",
-                    **{key: cycle[key] for key in ('start_request_id', 'supersedes', 'start_last', 'comparison_baseline_id')
+                    **{key: cycle[key] for key in ('start_request_id', 'supersedes', 'start_last', 'comparison_baseline_id', 'request_fingerprint', 'company_event', 'operator_request', 'repair_retry', 'temporary_retry', 'recovery_pause', 'runtime_binding', 'selected_retry_reservation_sha256')
                        if key in cycle}}, separators=(",", ":"))}
         if status in {"Complete", "Complete with exceptions"}:
             values["Completed At"] = cycle.setdefault("completed_at", now())
@@ -535,6 +922,83 @@ class Engine:
                       "on_insert": {"Started At": cycle["started_at"], "Started By": "Local helper (single writer)"},
                       "append_if_missing": True})
         self.state.save_cycle(cycle)
+
+    def assess_interrupted_cycle_recovery(self, cycle_id):
+        """Prove an exact recovery pause is currently safe without changing data."""
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise ValueError('Interrupted-cycle recovery requires an exact cycle ID.')
+        cycle_id = cycle_id.strip()
+        cycle = self.state.cycle(cycle_id)
+        if not cycle or cycle.get('status') in {'Complete', 'Complete with exceptions'}:
+            raise ValueError('Only an unfinished saved cycle can be paused for recovery.')
+        remote = [row for row in self.repo.read('Scan Cycles') if row.get('Cycle ID') == cycle_id]
+        if len(remote) != 1 or remote[0].get('Cycle Status') != cycle.get('status'):
+            raise ValueError('Cycle checkpoint no longer matches the workbook; refresh and reconcile before recovery.')
+        try:
+            remote_control = json.loads(remote[0].get('Notes') or '{}')
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Cycle workbook control is unreadable; refresh and reconcile before recovery.') from exc
+        local_ids = set(cycle.get('companies', {}))
+        if not isinstance(remote_control, dict) or set(remote_control.get('company_ids', [])) != local_ids:
+            raise ValueError('Cycle workbook scope no longer matches the saved checkpoint; refresh and reconcile before recovery.')
+        paused = sorted(company_id for company_id, item in cycle.get('companies', {}).items()
+                        if item.get('stage') in {'queued', 'inventory'})
+        if not paused:
+            raise ValueError('Interrupted cycle has no queued or in-progress work to pause.')
+        rows = {row.get('Company ID'): row for row in self._company_rows()}
+        if any(company_id not in rows for company_id in paused):
+            raise ValueError('A paused Company is missing from the workbook; reconcile before recovery.')
+        if any(rows[company_id].get('Active Cycle ID') != cycle_id for company_id in paused):
+            raise ValueError('A paused Company is no longer bound to this cycle; refresh and reconcile before recovery.')
+        stages = {}
+        for item in cycle.get('companies', {}).values():
+            stage = str(item.get('stage') or 'unknown')
+            stages[stage] = stages.get(stage, 0) + 1
+        fingerprint = hashlib.sha256(
+            '\n'.join(sorted(local_ids)).encode('utf-8')).hexdigest()
+        return {
+            'schema': 'interrupted-cycle-recovery-assessment-v1',
+            'cycle_id': cycle_id,
+            'eligible': True,
+            'current_status': cycle.get('status'),
+            'scope_count': len(local_ids),
+            'scope_company_ids_sha256': fingerprint,
+            'stage_counts': dict(sorted(stages.items())),
+            'paused_company_ids': paused,
+            'pause_count': len(paused),
+            'local_workbook_status_match': True,
+            'local_workbook_scope_match': True,
+            'active_membership_match': True,
+            'changes_applied': False,
+        }
+
+    def pause_interrupted_cycle(self, cycle_id, *, reason):
+        """Freeze an exact inactive cycle without discarding its checkpoint."""
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 256:
+            raise ValueError('Interrupted-cycle recovery requires a bounded reason.')
+        assessment = self.assess_interrupted_cycle_recovery(cycle_id)
+        cycle_id = assessment['cycle_id']
+        paused = assessment['paused_company_ids']
+        cycle = self.state.cycle(cycle_id)
+        rows = {row.get('Company ID'): row for row in self._company_rows()}
+        for company_id in paused:
+            item = cycle['companies'][company_id]
+            item['recovery_previous_stage'] = item['stage']
+            item['stage'] = 'paused'
+        hold = 'Interrupted cycle paused for recovery: ' + reason.strip()
+        self._commit(*[self._company_op(rows[company_id], {
+            'Scan State': 'Blocked / Manual Review', 'Automatic Retry?': 'No',
+            'Blocked Reason': hold, 'Next Action': 'Cycle preserved for explicit recovery; do not retry automatically.',
+            'Record Updated': now(),
+        }) for company_id in paused])
+        cycle['recovery_pause'] = {'reason': reason.strip(), 'paused_company_ids': sorted(paused),
+                                   'previous_stages': {company_id: cycle['companies'][company_id]['recovery_previous_stage']
+                                                       for company_id in sorted(paused)},
+                                   'paused_at': now()}
+        self.state.save_cycle(cycle)
+        self._sync_cycle(cycle)
+        return {'cycle_id': cycle_id, 'paused_company_ids': sorted(paused),
+                'status': cycle['status'], 'recovery_pause': dict(cycle['recovery_pause'])}
 
     def _history(self, posting, company):
         key = job_key(company["Company ID"], posting["ats"], posting.get("posting_id", ""), posting["url"])
@@ -780,18 +1244,42 @@ class Engine:
         else:
             snapshot["pending"] = copy.deepcopy(posting)
 
-        # New postings get free deterministic screening before they ever enter
-        # the Work queue. Changed previously reviewed postings always return to
-        # Needs Review so an earlier decision is not silently replaced.
-        if not old:
-            screening = screen_posting(posting)
+        # New postings and still-unreviewed Pending jobs get full screening,
+        # including pay/employment rule improvements, preserving choices and any
+        # existing Opportunity. Other prior decisions retain reassessment rules.
+        from .locations import check_posting_location
+        location_reason = check_posting_location(posting).rejection_reason
+        auto_location_rejection = bool(old and old.get("Added to Opportunities?") == "No"
+            and old.get("Decision") == "Reject"
+            and str(old.get("Rejection Reason", "")).startswith("Location exclusion:")
+            and "[US location cleanup]" in str(old.get("Review Notes", "")))
+        location_rescreen = bool(old and location_reason
+            and (old.get("Added to Opportunities?") == "Pending" and old.get("Review Status") == "Needs Review"
+                 or auto_location_rejection and old.get("Review Status") == "Reviewed")
+            and not old.get("Review Started At")
+            and not self._opportunity(posting, company, [snapshot.get("opportunity_url"), old.get("Official Job URL")]))
+        pending_rescreen = bool(old and old.get("Added to Opportunities?") == "Pending"
+            and old.get("Review Status") == "Needs Review" and not old.get("Review Started At")
+            and not self._opportunity(posting, company, [snapshot.get("opportunity_url"), old.get("Official Job URL")]))
+        candidate_screen = screen_posting(posting) if not old or pending_rescreen else None
+        # Managed claims can exist without an In Progress value in the Sheet.
+        if pending_rescreen and candidate_screen.reason:
+            from .location_cleanup import active_review_keys
+            state_path = getattr(self.state, "path", None)
+            if state_path and state_path != ":memory:":
+                if key in active_review_keys(Path(state_path).parent / "review-queue/concurrent/review-runtime.sqlite3"):
+                    return
+        pending_rejection = pending_rescreen and candidate_screen.reason
+        if not old or location_rescreen or pending_rejection:
+            screening = (candidate_screen if not old else
+                Screening(candidate_screen.reason if pending_rejection else location_reason, old.get("Review Notes", "")))
             auto_reason = screening.reason
             values["Review Notes"] = screening.review_note
 
             if auto_reason:
                 snapshot["evaluated"] = copy.deepcopy(posting)
                 snapshot["pending"] = None
-                snapshot["evaluations"] = [{
+                snapshot["evaluations"] = [*snapshot.get("evaluations", []), {
                     "decision": "reject",
                     "fit_level": None,
                     "narrative": auto_reason,
@@ -800,13 +1288,16 @@ class Engine:
                     "changed_fields": ["Initial evidence baseline"],
                 }]
                 values.update({
-                    "First Seen": stamp[:10], "Added to Opportunities?": "No",
-                    "Reconsideration Count": 0, "Reconsideration Status": "Eligible",
+                    "Added to Opportunities?": "No",
+                    "Reconsideration Count": reconsiderations(old) if old else 0,
+                    "Reconsideration Status": old.get("Reconsideration Status", "Eligible") if old else "Eligible",
                     "Review Status": "Reviewed", "Review Started At": "",
                     "Decision": "Reject", "Fit Level": "",
                     "Rejection Reason": auto_reason, "Last Evaluated": stamp,
                     "Description Hash": current_hash,
                 })
+                if not old:
+                    values["First Seen"] = stamp[:10]
                 self._notice(f"Filtered - {posting['title']} at {company['Company']}: {auto_reason}")
             else:
                 values.update({
@@ -854,7 +1345,7 @@ class Engine:
             append_notes=url_note, identity=history_identity,
         )
         history_op["expected"] = {h: (old or {}).get(h, "") for h in (
-            "Added to Opportunities?", "Review Status", "Decision", "Reconsideration Count",
+            "Added to Opportunities?", "Review Status", "Review Started At", "Decision", "Reconsideration Count",
             "Description Hash", "Source Hash", "Rejection Reason", "Review Notes")}
         if migrating_legacy_key:
             history_op["expected"]["Job Key"] = old["Job Key"]
@@ -955,8 +1446,12 @@ class Engine:
         self.state.save_cycle(cycle)
 
     def resume(self, cycle_id, retry_blocked=False):
+        from .retained_cycle_retirement_control import assert_cycle_not_retired
+        assert_cycle_not_retired(self.state, cycle_id)
         self.repo.validate_schema()
         cycle = self.state.cycle(cycle_id) or self._recover(cycle_id)
+        self.check_admitted_cycle(cycle)
+        self._assert_repair_retry_release(cycle)
         if cycle["status"] in {"Complete", "Complete with exceptions"} and not retry_blocked:
             return self.status(cycle_id)
         if retry_blocked:
@@ -976,22 +1471,33 @@ class Engine:
 
         # Re-read company rows between each company; add genuinely new intake to --all.
         processed = set()
+        fetch_work = CooperativeFetchWork(scope_id=cycle_id)
         while True:
             rows = self._company_rows()
             if cycle["all"]:
                 for company in rows:
-                    if str(company.get("Company Status", "Active")).strip().casefold() in {"pause", "paused", "remove"}:
-                        continue
-                    self._assign_company_id(company)
+                    if not company.get("Company ID"):
+                        self._assign_company_id(company)
                     cid = company.get("Company ID")
-                    if cid and cid not in cycle["companies"] and not company.get("Last Successful Scan") and str(company.get("Company Status", "Active")).strip().casefold() not in {"pause", "paused", "remove"}:
-                        cycle["companies"][cid] = {"company": company["Company"], "stage": "queued"}
-                        self.state.save_cycle(cycle)
-                        self._sync_cycle(cycle)
-                        values = {"Active Cycle ID": cycle_id, "Record Updated": now()}
-                        if company.get("Scan State") != "Blocked / Manual Review":
-                            values["Scan State"] = "Queued"
-                        self._commit(self._company_op(company, values))
+                    if not cid or cid in cycle["companies"] or company.get("Last Successful Scan"):
+                        continue
+                    admitted = {}
+                    try:
+                        self._admit_source_fact(admitted, company)
+                    except ValueError:
+                        continue
+                    cycle["companies"][cid] = {
+                        "company": company["Company"], "stage": "queued",
+                        **{key: admitted[key] for key in (
+                            'outcome_source_revision', 'outcome_source_fact',
+                            'installed_source_configuration') if key in admitted},
+                    }
+                    self.state.save_cycle(cycle)
+                    self._sync_cycle(cycle)
+                    values = {"Active Cycle ID": cycle_id, "Record Updated": now()}
+                    if company.get("Scan State") != "Blocked / Manual Review":
+                        values["Scan State"] = "Queued"
+                    self._commit(self._company_op(company, values))
             available = [(cid, data) for cid, data in cycle["companies"].items() if cid not in processed]
             if not available:
                 break
@@ -1015,11 +1521,23 @@ class Engine:
                     item.update(stage="blocked", reason="Manual-review hold; explicit --retry-blocked required")
                     self.state.save_cycle(cycle)
                     continue
+                item.pop('outcome_failure', None)
+                self.state.save_cycle(cycle)
                 self._commit(self._company_op(company, {"Active Cycle ID": cycle_id, "Scan State": "In Progress", "Record Updated": now()}))
-                inventory = self.fetcher(str(company.get("ATS / Source", "")), str(company.get("Official Careers URL", "")), cid, company["Company"])
+                with fetch_work.bind_worker(company["Company"]):
+                    inventory = self.fetcher(str(company.get("ATS / Source", "")), str(company.get("Official Careers URL", "")), cid, company["Company"])
+                from .company_events import source_revision as company_source_revision
                 item.update(jobs=inventory.jobs, inventory_status=inventory.status, reason=inventory.reason,
                             source_url=inventory.source_url, ats=inventory.ats, fetched_at=now(), stage="inventory",
-                            staging_complete=False, next_job_index=0)
+                            browser_pending_urls=inventory.browser_pending_urls,
+                            browser_discovery_incomplete=inventory.browser_discovery_incomplete,
+                            staging_complete=False, next_job_index=0,
+                            outcome_source_revision=company_source_revision(company))
+                failure = validate_outcome_failure(inventory.outcome_failure)
+                if failure is not None:
+                    item['outcome_failure'] = failure
+                else:
+                    item.pop('outcome_failure', None)
                 self.state.save_cycle(cycle)
                 if inventory.status in {"blocked", "failed", "unsupported"}:
                     item["stage"] = inventory.status
@@ -1046,7 +1564,8 @@ class Engine:
 
     def resume_local(self, cycle_id, sync_interval=60, **options):
         from .local_pipeline import LocalPipeline
-        return LocalPipeline(self, cycle_id, sync_interval=sync_interval).run(**options)
+        return LocalPipeline(self, cycle_id, sync_interval=sync_interval,
+                             sync_only=options.get('sync_only', False)).run(**options)
 
     def resume_parallel(self, cycle_id, retry_blocked=False, fetch_workers=1, assignment_window=25,
                         sync_only=False, defer_sync=False):
@@ -1056,6 +1575,8 @@ class Engine:
         Inventory durably saved in the SQLite inbox. Only this thread accesses
         Sheets and cycle checkpoints; producer threads only append inbox data.
         """
+        from .retained_cycle_retirement_control import assert_cycle_not_retired
+        assert_cycle_not_retired(self.state, cycle_id)
         if defer_sync and self.inbox is None:
             raise ValueError("Deferred sync requires a durable inventory inbox")
         if defer_sync and sync_only:
@@ -1066,7 +1587,9 @@ class Engine:
             raise ValueError("Assignment window must be between 1 and 100")
 
         self.repo.validate_schema()
-        cycle = self.state.cycle(cycle_id) or self._recover(cycle_id)
+        cycle = self.state.cycle(cycle_id) or self._recover(cycle_id, sync_only=sync_only)
+        self.check_admitted_cycle(cycle, sync_only=sync_only)
+        self._assert_repair_retry_release(cycle)
         if self.inbox is not None:
             for cid, item in cycle["companies"].items():
                 saved = self.inbox.get(cycle_id, cid)
@@ -1106,6 +1629,7 @@ class Engine:
         dashboard = TerminalDashboard(fetch_workers)
         self._dashboard = dashboard
         dashboard.start()
+        shared_work = CooperativeFetchWork(max_pending=2 * fetch_workers, scope_id=cycle_id)
 
         def worker_slot():
             thread = get_ident()
@@ -1117,54 +1641,95 @@ class Engine:
                 return worker_slots[thread]
 
         def fetch_company(snapshot):
-            cid = snapshot["Company ID"]
-            slot = worker_slot()
-            dashboard.worker_fetching(slot, snapshot["Company"])
-            started.put(cid)
             try:
-                inventory = self.fetcher(
-                    str(snapshot.get("ATS / Source", "")),
-                    str(snapshot.get("Official Careers URL", "")),
-                    cid, snapshot["Company"],
-                )
-                if not isinstance(inventory, Inventory):
-                    inventory = Inventory("failed", reason="Fetch worker returned an invalid inventory result")
-            except Exception as exc:
-                dashboard.worker_failed(slot, snapshot["Company"])
-                inventory = Inventory("failed", reason=f"Fetch worker failed: {type(exc).__name__}")
-            # Outside the fetch exception handler: durability failures must not
-            # replace a successfully fetched inventory with an error payload.
-            if self.inbox is not None:
-                self.inbox.save(cycle_id, cid, inventory_payload(inventory, snapshot))
-            dashboard.worker_handoff(slot, snapshot["Company"], len(inventory.jobs))
-            return cid, inventory
+                cid = snapshot["Company ID"]
+                slot = worker_slot()
+                dashboard.worker_fetching(slot, snapshot["Company"])
+                started.put(cid)
+                with shared_work.bind_worker(snapshot["Company"]):
+                    try:
+                        inventory = self.fetcher(
+                            str(snapshot.get("ATS / Source", "")),
+                            str(snapshot.get("Official Careers URL", "")),
+                            cid, snapshot["Company"],
+                        )
+                        if not isinstance(inventory, Inventory):
+                            inventory = Inventory("failed", reason="Fetch worker returned an invalid inventory result")
+                    except Exception as exc:
+                        dashboard.worker_failed(slot, snapshot["Company"])
+                        inventory = Inventory("failed", reason=f"Fetch worker failed: {type(exc).__name__}")
+                    # Durability failures must surface, never replace a fetched
+                    # inventory with an error payload or a success checkpoint.
+                    payload = inventory_payload(inventory, snapshot)
+                    if self.inbox is not None:
+                        self.inbox.save(cycle_id, cid, payload)
+                    dashboard.worker_handoff(slot, snapshot["Company"], len(inventory.jobs))
+                    return cid, inventory, payload
+            finally:
+                shared_work.company_done()
 
         def set_writer_status(company, done, total, elapsed, processed=0):
             dashboard.writer_progress(company, done, total, elapsed, processed)
 
         processed = set()
         in_flight = {}
+        helpers = {}
         saving_cid = None
         planner = None
         window_size = max(assignment_window, fetch_workers)
-        with _fetch_pool(fetch_workers) as executor:
+
+        def stop_helpers():
+            for future, stop in helpers.items():
+                stop.set()
+                future.cancel()
+
+        @contextmanager
+        def helper_lifetime():
+            try:
+                yield
+            finally:
+                # End helper loops before executor shutdown waits for threads.
+                # Owners still finish or cancel their own outstanding details.
+                stop_helpers()
+
+        def help_company(stop):
+            slot = worker_slot()
+            try:
+                shared_work.help_until_finished(
+                    stop, on_help=lambda name: dashboard.worker_assisting(slot, name))
+            finally:
+                dashboard.worker_assisting(slot, "")
+
+        with _fetch_pool(fetch_workers) as executor, helper_lifetime():
             def collect_finished():
+                for future in list(helpers):
+                    if future.done():
+                        helpers.pop(future)
+                        if not future.cancelled():
+                            future.result()
                 for future in list(in_flight):
                     if not future.done():
                         continue
                     cid = in_flight.pop(future)
                     item = cycle["companies"][cid]
+                    fetched_payload = None
                     try:
-                        result_cid, inventory = future.result()
+                        result_cid, inventory, fetched_payload = future.result()
                         if result_cid != cid or not isinstance(inventory, Inventory):
                             inventory = Inventory("failed", reason="Fetch worker returned an invalid inventory result")
+                            fetched_payload = None
                     except (sqlite3.Error, OSError):
                         raise  # Local durability failed; keep the previous checkpoint.
                     except Exception as exc:
                         inventory = Inventory("failed", reason=f"Fetch worker failed: {type(exc).__name__}")
                     saved = self.inbox.get(cycle_id, cid) if self.inbox is not None else None
-                    payload = saved[0] if saved else inventory_payload(inventory, item)
+                    payload = saved[0] if saved else (fetched_payload or inventory_payload(inventory, item))
                     item.update(payload, stage="inventory", staging_complete=False, next_job_index=0)
+                    failure = validate_outcome_failure(inventory.outcome_failure)
+                    if failure is not None:
+                        item['outcome_failure'] = failure
+                    else:
+                        item.pop('outcome_failure', None)
                     self.state.save_cycle(cycle)
                     if self.inbox is not None:
                         item.pop("jobs", None)
@@ -1214,21 +1779,54 @@ class Engine:
                     else:
                         operations.append(self._company_op(company, {"Active Cycle ID": cycle_id, "Scan State": "Queued", "Record Updated": now()}))
                         item["requested_url"] = company["Official Careers URL"]
+                        item.pop('outcome_failure', None)
+                        # Keep M3's source fence in durable cycle state.  The
+                        # inbox payload is F6-bound and must remain byte-for-
+                        # byte compatible with existing receipt semantics.
+                        from .company_events import source_revision as company_source_revision
+                        item["outcome_source_revision"] = company_source_revision(company)
                         assignments.append((cid, copy.deepcopy(company)))
                         capacity -= 1
                         continue
                     self.state.save_cycle(cycle)
                     processed.add(cid)
                 if assignments:
+                    # New companies take priority. Stop an earlier helper batch
+                    # before queueing them; already running details can finish.
+                    stop_helpers()
                     self._commit(*operations)
                     self.state.save_cycle(cycle)
                     for cid, snapshot in assignments:
-                        in_flight[executor.submit(fetch_company, snapshot)] = cid
+                        shared_work.company_added()
+                        try:
+                            future = executor.submit(fetch_company, snapshot)
+                        except BaseException:
+                            shared_work.company_done()
+                            raise
+                        # Canceled assignments never enter fetch_company's
+                        # finally block, but must release their accounting.
+                        future.add_done_callback(
+                            lambda done: shared_work.company_done() if done.cancelled() else None)
+                        in_flight[future] = cid
+
+            def supply_helpers():
+                if sync_only or not in_flight:
+                    return
+                assigned_ids = set(in_flight.values())
+                if any(cid not in processed and cid not in assigned_ids and item.get("stage") == "queued"
+                       for cid, item in cycle["companies"].items()):
+                    return
+                # These futures sit behind company assignments in the same
+                # bounded executor. They can only use otherwise idle workers.
+                for _ in range(max(0, fetch_workers - 1 - len(helpers))):
+                    stop = Event()
+                    helpers[executor.submit(help_company, stop)] = stop
 
             def service_fetchers(rows=None):
                 collect_finished()
                 record_started()
                 refill(rows)
+                supply_helpers()
 
             while True:
                 rows = self._company_rows()
@@ -1252,7 +1850,7 @@ class Engine:
                                    if cid not in processed and item.get("stage") == "inventory"]
                 if not inventory_ready:
                     if in_flight:
-                        wait(in_flight, return_when=FIRST_COMPLETED)
+                        wait([*in_flight, *helpers], return_when=FIRST_COMPLETED)
                         continue
                     if not sync_only and any(cid not in processed and item.get("stage") == "queued"
                            for cid, item in cycle["companies"].items()):
@@ -1346,6 +1944,9 @@ class Engine:
             if in_flight:
                 for future in in_flight:
                     future.cancel()
+        for future in helpers:
+            if not future.cancelled():
+                future.result()
         self._sync_cycle(cycle)
         self._checkpoint()
         return self.status(cycle_id)
@@ -1364,6 +1965,8 @@ class Engine:
         return len(rows)
 
     def import_decisions(self, cycle_id, path):
+        from .retained_cycle_retirement_control import assert_cycle_not_retired
+        assert_cycle_not_retired(self.state, cycle_id)
         with Path(path).open(encoding="utf-8") as stream:
             decisions = [json.loads(line) for line in stream if line.strip()]
         if any(not isinstance(d, dict) for d in decisions):
@@ -1373,8 +1976,13 @@ class Engine:
             raise ValueError("Missing or duplicate decision keys in import file")
         if not decisions:
             return self.status(cycle_id)
-        planner = PlanningRepository(self.repo)
         reviews = {r["job_key"]: r for r in self.state.reviews(cycle_id)}
+        if any(key not in reviews for key in keys):
+            raise ValueError(
+                "Decision file has no matching saved legacy review queue. "
+                "Current scans use job-search-reviewer submit; no decisions were saved."
+            )
+        planner = PlanningRepository(self.repo)
         for start in range(0, len(decisions), self.batch_size):
             chunk = decisions[start:start + self.batch_size]
             company_ids = {reviews[d["job_key"]]["company_id"] for d in chunk if d["job_key"] in reviews}
@@ -1756,19 +2364,50 @@ def run_demo(output_dir):
     excluded = dict(posting, posting_id="124", title="Software Engineer", url="https://boards.greenhouse.io/demo/jobs/124")
     repo = MemoryRepository({"Companies": [company], "Job History": [], "Opportunities": [], "Scan Cycles": []})
     state = State(destination / "demo-state.db")
-    engine = Engine(repo, state, fetcher=lambda *args: Inventory(status="complete", jobs=[posting, excluded], reason="Offline fixture", source_url=company["Official Careers URL"]))
-    cycle = engine.start_cycle(["DEMO-001"])
-    before = engine.resume(cycle)
-    engine.export_reviews(cycle, destination / "reviews.jsonl")
-    queued = state.reviews(cycle, "pending")[0]
-    decision = {"job_key": queued["job_key"], "description_hash": queued["description_hash"], "decision": "accept", "fit_level": "Strong",
-                "narrative": "DEMO ONLY: customer discovery and field deployment align with the fictional test profile; no mandatory clearance or code ownership. Confirm travel. Resume selection would be performed by the reviewer.",
-                "reviewer": "Offline demonstration fixture", "policy_version": POLICY_VERSION, "mandatory_clearance": False,
-                "code_authoring_required": False, "primary_test_automation": False, "base_max_usd": 190000, "material_change": False}
-    decision_path = destination / "decisions.example.jsonl"
-    decision_path.write_text(json.dumps(decision) + "\n", encoding="utf-8")
-    after = engine.import_decisions(cycle, decision_path)
-    output = {"before_review": before, "after_review": after, "tables": {tab: repo.read(tab) for tab in ("Companies", "Job History", "Opportunities", "Scan Cycles")}}
-    (destination / "demo-results.json").write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
-    state.close()
-    return {"output_dir": str(destination.resolve()), "before_review": before, "after_review": after, "notice": "Offline fixtures only. No Google writes or AI/API charges."}
+    try:
+        engine = Engine(repo, state, fetcher=lambda *args: Inventory(status="complete", jobs=[posting, excluded], reason="Offline fixture", source_url=company["Official Careers URL"]))
+        cycle = engine.start_cycle(["DEMO-001"])
+        before = engine.resume(cycle)
+        from .review_queue import export_review_queues
+        from .review_runtime import Runtime
+        from .review_writeback import sync_pending
+        queue = destination / "review-queue"
+        export_review_queues(repo, queue)
+        runtime = Runtime(queue)
+        try:
+            # These are declared fictional fixture assessments, never model output.
+            owner = runtime.start(1)["run_id"]
+            titles = runtime.next(1, owner)["items"]
+            claim_fields = ("job_key", "source_hash", "claim_token", "input_version")
+            if titles:
+                runtime.submit(1, owner, [{**{k:item[k] for k in claim_fields},
+                    "decision":"RESCUE", "reason":"DEMO ONLY: fictional deployment title merits description review."}
+                    for item in titles])
+            owner = runtime.start(2)["run_id"]
+            descriptions = runtime.next(2, owner)["items"]
+            runtime.submit(2, owner, [{**{k:item[k] for k in claim_fields},
+                "triage_decision":"ESCALATE", "description_complete":True,
+                "reason":"DEMO ONLY: fixture describes customer deployment responsibilities.",
+                "evidence_source":"offline_demo_fixture", "evidence_locator":"Job Evidence exact fixture identity",
+                "evidence_packet":{"core_responsibilities":["Lead customer deployments and technical discovery."]}}
+                for item in descriptions])
+            owner = runtime.start(3)["run_id"]
+            item = runtime.next(3, owner)["items"][0]
+            decision = {**{k:item[k] for k in claim_fields}, "decision":"Accept", "fit_level":"Strong",
+                "reason":"DEMO ONLY: customer discovery and field deployment match the fictional test profile.",
+                "location_check":{"status":"verified_us", "source_value":posting["location"],
+                                  "evidence":"Explicit Remote, US location in the fictional posting."},
+                "policy_conflicts":[]}
+            (destination / "decisions.example.jsonl").write_text(json.dumps(decision) + "\n", encoding="utf-8")
+            runtime.submit(3, owner, [decision])
+            delivery = sync_pending(runtime, 3, owner, repo=repo, lock_path=destination / "demo-review.lock")
+            if delivery.get("counts") != {"Written":1}:
+                raise RuntimeError("Offline demonstration review did not verify its fixture delivery")
+            after = engine.status(cycle)
+        finally:
+            runtime.close()
+        output = {"before_review": before, "after_review": after, "tables": {tab: repo.read(tab) for tab in ("Companies", "Job History", "Opportunities", "Scan Cycles")}}
+        (destination / "demo-results.json").write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {"output_dir": str(destination.resolve()), "before_review": before, "after_review": after, "notice": "Offline fixtures only. No Google writes or AI/API charges."}
+    finally:
+        state.close()

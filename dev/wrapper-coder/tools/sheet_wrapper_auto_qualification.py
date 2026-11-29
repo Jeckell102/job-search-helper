@@ -55,7 +55,7 @@ GROUP_REVIEWED_TOOLS = REVIEWED_TOOLS + (
 PROVIDER_REVIEWED_TOOLS = GROUP_REVIEWED_TOOLS + (
     'sheet_classic_provider.py', 'sheet_classic_regression.py', 'classic_wrapper_correction.py',
     'sheet_modern_provider.py', 'sheet_modern_regression.py', 'ordinary_validation_retry.py',
-    'between_scrape_repairs.py', 'repair_companion.py', 'ordinary_wrapper_attempts.py', 'stale_wrapper_candidate.py',
+    'ordinary_validation_lane.py', 'between_scrape_repairs.py', 'repair_companion.py', 'ordinary_wrapper_attempts.py', 'stale_wrapper_candidate.py',
 )
 PROVIDER_RUNTIME = ('src/job_search_helper/successfactors.py', 'src/job_search_helper/discovery.py')
 REQUEST_FIELDS = frozenset({'cycle_id', 'company_id', 'source_revision', 'category',
@@ -466,10 +466,17 @@ def qualify_pilot(project, candidate_root, manifest, request, *, pilot_request):
         report = qualify_ordinary(candidate_root, manifest, company, request,
                                   python=project / '.venv/bin/python',
                                   runner=Path(__file__).with_name('sheet_breezy_dispatch.py'))
-        _scope_and_origin(manifest, request, profile)
-        _verify_dispatch_delta(project, candidate_root, manifest, profile)
-        raw = _receipt(manifest, report, request, owner.tools, profile)
-        _seal(owner, manifest['release_id'] + '.json', raw)
+        from ordinary_validation_lane import ACTIVE, commit_fence, witness_source_fence
+        with witness_source_fence():
+            _scope_and_origin(manifest, request, profile)
+            _verify_dispatch_delta(project, candidate_root, manifest, profile)
+            raw = _receipt(manifest, report, request, owner.tools, profile)
+            with commit_fence():
+                if ACTIVE.get():
+                    from job_search_helper.integration_release import _write_json
+                    _write_json(Path(candidate_root).parent / 'validation-observation.json',
+                                {'manifest': manifest, 'report': report})
+                _seal(owner, manifest['release_id'] + '.json', raw)
         return report
 
 

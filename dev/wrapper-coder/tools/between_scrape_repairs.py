@@ -1,4 +1,4 @@
-"""Recover ordinary wrapper work from sealed scrape scopes after the wait ends."""
+"""Resolve independent engineering requests and historical ordinary scrape scopes."""
 from pathlib import Path
 import time
 
@@ -41,7 +41,48 @@ def window_open(database):
     return time.time() < window['deadline'] and not (folder / 'repair-closed.json').exists()
 
 
-def current_request(database, request):
-    from sheet_wrapper_rows import read_workflow_requests
+def engineering_requests(database):
+    """Return current typed failures, including producer checkpoints preceding any workflow seal."""
+    import sqlite3
+    from contextlib import closing
 
-    return request in sealed_requests(database) and bool(read_workflow_requests((request,)))
+    from job_search_helper import cli
+    from job_search_helper.engine import State
+    from job_search_helper.ordinary_wrapper_queue import FIELDS, install, present, record
+    from job_search_helper.runner import _load_environment
+    from sheet_wrapper_rows import _local_candidates
+
+    _load_environment()
+    if cli.storage_backend() != 'sqlite':
+        return ()
+    observations = {}
+    missing = []
+    with closing(cli.get_repository(write=False)) as local, closing(State(database, readonly=True)) as state:
+        rows = _local_candidates(local, state, observations=observations, engineering=True)
+        requests = tuple({key: row[key] for key in FIELDS} for row in rows.values())
+        indexed = state.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ordinary_wrapper_requests'"
+        ).fetchone()
+        for request in requests:
+            stamp = observations[request['company_id']]
+            if not indexed or not present(state.connection, request, stamp):
+                missing.append((request, stamp))
+
+    if missing:
+        # Older releases persisted the same immutable evidence inside their cycle checkpoints.
+        # Import it once. Recheck the stamp under the writer lock in case the producer advanced.
+        import json
+        with closing(sqlite3.connect(database, timeout=5)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            install(db)
+            for request, stamp in missing:
+                checkpoint = db.execute('SELECT data FROM cycles WHERE id=?', (request['cycle_id'],)).fetchone()
+                item = json.loads(checkpoint[0]).get('companies', {}).get(request['company_id'], {}) if checkpoint else {}
+                if item.get('wrapper_observation_sha256') == stamp:
+                    record(db, request, stamp)
+            requests = tuple(request for request in requests if present(db, request, observations[request['company_id']]))
+    return requests
+
+
+def current_request(database, request):
+    return request in engineering_requests(database)

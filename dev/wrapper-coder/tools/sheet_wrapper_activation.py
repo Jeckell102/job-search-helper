@@ -1,7 +1,9 @@
 """Continue only the ordinary release selected by an independently pinned approval."""
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
+from pathlib import Path
 import os
+import json
 
 from amphenol_retry_completion import RetryReleaseApproval
 from job_search_helper import cli, private_file_custody as custody
@@ -78,7 +80,30 @@ def _completed_install(records, manifest, request, task_id):
     return binding
 
 
-def _advance_installed(coordinator, project, database, manifest, binding, pins):
+@contextmanager
+def release_controls(coordinator, task_id, request):
+    from sheet_wrapper_pickup import registered
+
+    store = coordinator.store
+    from ordinary_validation_lane import try_lock
+    with try_lock(store.base / 'ordinary-release-source.lock') as acquired, store.connect() as db:
+        if not acquired:
+            raise UnfinishedScrapeWork('Another witness is committing its measured source.')
+        db.execute('BEGIN IMMEDIATE')
+        task = registered(db, request)
+        settings = {key: json.loads(raw) for key, raw in db.execute(
+            "SELECT key,value FROM settings WHERE key IN ('pilot_task','queue_enabled','campaign_enabled','autopilot_enabled')")}
+        if (not enabled(db) or coordinator.stop.is_set() or not task or task['id'] != task_id
+                or task.get('sheet_wrapper_request') != request or task.get('stop_requested')
+                or task.get('status') != 'AWAITING_LIVE_VALIDATION' or any(settings.values())
+                or store._inference_pending(db)
+                or db.execute('SELECT 1 FROM receipts WHERE task=? AND result IS NULL', (task_id,)).fetchone()):
+            raise ValueError('Ordinary release controls changed before installation or retry dispatch.')
+        store._require_disk_capacity(db)
+        yield
+
+
+def _advance_installed(coordinator, project, database, manifest, binding, pins, *, action_guard=nullcontext, background=False):
     attempt = binding['attempt_id']
     intent = database.parent / 'repair-retry' / 'intents' / (attempt + '.json')
     needs_scheduling = not intent.exists()
@@ -97,7 +122,8 @@ def _advance_installed(coordinator, project, database, manifest, binding, pins):
     if current != binding:
         raise ValueError('Scheduled ordinary attempt differs from the active installation.')
     if needs_scheduling:
-        delivered = RepairRetryBridge(database, current_source_revision=_revision).deliver(binding, qualified=True)
+        with action_guard():
+            delivered = RepairRetryBridge(database, current_source_revision=_revision).deliver(binding, qualified=True)
         state = delivered['state']
         if state in ('WAITING_SAFE_REQUEST_BOUNDARY', 'STALE_COMPANY_REVISION'):
             return {'state': state, 'attempt_id': attempt}
@@ -105,7 +131,7 @@ def _advance_installed(coordinator, project, database, manifest, binding, pins):
         state = 'REQUEST_ALREADY_DURABLE'
     schedule = {k: binding[k] for k in ('attempt_id', 'company_id', 'source_revision', 'failed_request_id')}
     schedule.update(release_id=manifest['release_id'], state=state)
-    launched = continue_scheduled_qualified(project, schedule, **pins, database=database)
+    launched = continue_scheduled_qualified(project, schedule, **pins, database=database, action_guard=action_guard, background=background)
     worker = launched['retry']
     if worker['state'] == 'COMPLETE':
         return acknowledge_completion(coordinator, database, cli.job_database_path(), manifest, attempt)
@@ -145,6 +171,30 @@ def _approval(project, release_id):
         os.close(descriptor)
 
 
+def outstanding_repass(store, database, proposed_id):
+    """Keep an installed ordinary release active until its company retry settles."""
+    from job_search_helper.integration_release import _completed_receipt
+    from sheet_wrapper_completion import read_completion
+
+    head = assert_release_settled(database.parent)
+    if not head or head['state'] != 'COMPLETE' or head['release_id'] == proposed_id:
+        return False
+    # Administrative runtime updates use a different record/receipt format and
+    # do not schedule an ordinary company retry.
+    if Path(head['record']) == database.parent / 'native-runtime-releases' / head['release_id']:
+        return False
+    record = Path(head['record'])
+    manifest = canonical_manifest(_read_json(record / 'manifest.json'))
+    receipt = _completed_receipt(record / 'receipt.json', head, manifest, require_digest=True)
+    if receipt['verification'].get('schema') != 'ordinary-wrapper-runtime-verification-v1':
+        return False
+    binding = canonical_retry_binding(_retry_binding(receipt))
+    if not (database.parent / 'repair-retry' / 'intents' / (binding['attempt_id'] + '.json')).is_file():
+        return True
+    report = read_completion(store, database, cli.job_database_path(), manifest, binding['attempt_id'])
+    return report['state'] != 'CONFIRMED' and not report['state'].startswith('HELD_')
+
+
 def continue_if_admitted(coordinator, project, folder, task_id, request, previous, *, pilot_request=None):
     from sheet_wrapper_auto_qualification import matches_pilot, read_pilot_approval
 
@@ -180,14 +230,20 @@ def continue_if_admitted(coordinator, project, folder, task_id, request, previou
                     or store.queue_enabled() or store.campaign_enabled() or store.autopilot_enabled()
                     or store.unresolved_inferences()):
                 return None
+        def action_guard():
+            return release_controls(coordinator, task_id, request)
+
+        background = os.environ.get('WRAPPER_WORKFLOW_REPAIR_PILOT') == 'ordinary'
         binding = _completed_install(records, manifest, request, task_id)
         if binding:
-            report = _advance_installed(coordinator, project, database, manifest, binding, pins)
+            report = _advance_installed(coordinator, project, database, manifest, binding, pins, action_guard=action_guard, background=background)
         else:
             from sheet_provider_profile import qualified_paths
             from sheet_wrapper_supervision import current_row
             if previous.get('attempt_id'):
                 raise ValueError('An already scheduled spreadsheet release lost its install receipt.')
+            if background and outstanding_repass(coordinator.store, database, manifest['release_id']):
+                return {'state': 'WAITING_FOR_EXACT_RETRY', 'task_id': task_id}
             assert_release_settled(database.parent)
             row = current_row(request)
             if row is None:
@@ -198,7 +254,7 @@ def continue_if_admitted(coordinator, project, folder, task_id, request, previou
                 raise ValueError('Current task no longer owns the qualified wrapper.')
             try:
                 result = release_candidate(project, folder / 'candidate', database, records, manifest,
-                                           candidate=candidate, read_origin=read_origin, **pins)
+                                           candidate=candidate, read_origin=read_origin, action_guard=action_guard, background=background, **pins)
             except UnfinishedScrapeWork:
                 return {'state': 'WAITING_FOR_SCRAPER', 'task_id': task_id}
             attempt = result['release']['attempt_id']

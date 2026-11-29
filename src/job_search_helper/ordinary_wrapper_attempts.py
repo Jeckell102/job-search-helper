@@ -40,6 +40,50 @@ def unsettled(db, owner):
                     AND status IN ('DISPATCHING','UNCERTAIN') LIMIT 1""", (owner,)).fetchone())
 
 
+def planned_public_edit(db, task):
+    """Identify an inspect checkpoint mislabelled blocked after a host-verified employer read."""
+    checkpoint = task.get('checkpoint') or {}
+    integration = task.get('integration') or {}
+    plan = (task.get('workflow') or {}).get('plan') or {}
+    action = checkpoint.get('next_action', '')
+    if (task.get('phase') != 'inspect' or checkpoint.get('outcome') != 'blocked'
+            or not task.get('reason', '').startswith('Worker blocked: ')
+            or plan.get('remaining') != [] or plan.get('next') is not None
+            or integration.get('company_id') != task['sheet_wrapper_request']['company_id']
+            or not re.match(r'(?i)^(edit|modify|update|implement|patch|add|fix)\b', action)
+            or not any(path in action for path in (task.get('edit_scope') or {}).get('paths', []))
+            or not any(test in action for test in integration.get('tests', []))):
+        return []
+    url = integration.get('configured_url')
+    selected = next((s for s in plan.get('sources', []) if s.get('url') == url), {})
+    targets = (task.get('evidence_requirements') or {}).get('source_targets', [])
+    target = next((t for t in targets if t.get('url') == url), {})
+    terms = target.get('identity_terms') or []
+    latest = db.execute("""SELECT MAX(id) FROM receipts WHERE task=? AND phase='inspect'
+        AND name IN ('web_read','rendered_web_read') AND json_extract(arguments,'$.url')=?""", (task['id'], url)).fetchone()[0]
+    for rid in reversed(selected.get('receipt_ids', [])):
+        if rid != latest:
+            continue
+        row = db.execute("""SELECT arguments,result FROM receipts WHERE id=? AND task=? AND phase='inspect'
+            AND name IN ('web_read','rendered_web_read') AND result IS NOT NULL""", (rid, task['id'])).fetchone()
+        if not row:
+            continue
+        args, result = map(json.loads, row)
+        page = result.get('result') or {}
+        title = str(page.get('title') or '')
+        body = title + ' ' + str(page.get('text') or '')
+        if (result.get('ok') is not True or args.get('url') != url or page.get('url') != url
+                or type(page.get('status')) is not int or not 200 <= page['status'] < 300
+                or not terms or not any(str(term).casefold() in body.casefold() for term in terms)
+                or re.search(r'(?i)captcha|access denied|just a moment|verify (?:that )?you are human|sign in required', body)
+                or not any(isinstance(link, dict) and link.get('url') and
+                           re.search(r'(?i)jobs?|positions?|careers?', str(link.get('text') or ''))
+                           for link in page.get('links', []))):
+            continue
+        return [rid]
+    return []
+
+
 def retry_after(db, task, number):
     """Return a due time only for a settled automatic failure on an owned draft."""
     request = task['sheet_wrapper_request']
@@ -65,7 +109,7 @@ def retry_after(db, task, number):
             'The single continuation returned no acceptable target edit.',
             'Worker blocked: Repeated actions added no source coverage or changes.; '
             'next: Inspect the saved work plan and missing evidence.',
-        }
+        } or bool(planned_public_edit(db, task))
     if not engineering_failure:
         return None
     owner = task['id']
@@ -147,6 +191,10 @@ def attempt_feedback(db, task):
     data = {'task_id': task['id'], 'status': task['status'], 'reason': task['reason'][:500],
             'checkpoint': {k: str((task.get('checkpoint') or {}).get(k, ''))[:700]
                            for k in ('summary', 'next_action')}, 'receipts': []}
+    if task.get('status') == 'PAUSED_BLOCKED':
+        public_receipts = planned_public_edit(db, task)
+        if public_receipts:
+            data['public_source_receipt_ids'] = public_receipts
     observation = closed_validation_observation(db, task)
     if observation:
         data['prior_validation_observation'] = observation

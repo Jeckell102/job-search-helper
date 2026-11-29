@@ -25,7 +25,20 @@ class CompanionTests(unittest.TestCase):
             self.assertFalse(native_scheduler_active(base))
 
     def test_requires_fresh_upgraded_native_heartbeat_before_retiring(self):
-        heartbeat = {'state': 'ACTIVE', 'updated_at': 100, 'catch_up': {'ordinary_repair_supervisor': 2}}
+        heartbeat = {'state': 'ACTIVE', 'updated_at': 100, 'catch_up': {'ordinary_repair_supervisor': 3}}
         self.assertTrue(native_supervisor_ready(heartbeat, 101))
         self.assertFalse(native_supervisor_ready(heartbeat, 300))
         self.assertFalse(native_supervisor_ready({**heartbeat, 'catch_up': {}}, 101))
+
+
+    def test_validation_confirms_only_its_own_native_heartbeat(self):
+        mark = {'state': 'ACTIVE', 'ordinary_validation_supervisor': 1, 'updated_at': 100}
+        self.assertTrue(native_supervisor_ready(mark, 101, 'validation'))
+        self.assertFalse(native_supervisor_ready(mark, 101, 'engineering'))
+        self.assertFalse(native_supervisor_ready(mark, 220, 'validation'))
+        self.assertFalse(native_supervisor_ready({'state': 'ACTIVE', 'updated_at': 100,
+            'catch_up': {'ordinary_repair_supervisor': 3}}, 101, 'validation'))
+
+    def test_receipt_paths_separate_the_two_processes(self):
+        from repair_companion import companion_name
+        self.assertNotEqual(companion_name('validation'), companion_name('engineering'))

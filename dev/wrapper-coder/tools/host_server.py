@@ -118,7 +118,7 @@ def scoped_workflow_catch_up(coordinator):
 
         result = run_exclusive_tick(coordinator.store.base, lambda: _ordinary_workflow_catch_up(coordinator, database))
         if result.get('state') != 'ORDINARY_REPAIR_SUPERVISION_BUSY':
-            result = dict(result, ordinary_repair_supervisor=2)
+            result = dict(result, ordinary_repair_supervisor=3)
         return result
     with admit_pilot(database, saved_pilot=source == 'saved-pilot') as admission:
         if admission is None:
@@ -139,33 +139,22 @@ def scoped_workflow_catch_up(coordinator):
 
 
 def _ordinary_workflow_catch_up(coordinator, database):
-    from between_scrape_repairs import window_open
-    from job_search_helper.cli import job_database_path
-    from job_search_helper.workflow_repair import admit_ordinary_repairs, settle_published_after_deadline
-    from sheet_wrapper_completion import acknowledge_completion
-    from sheet_wrapper_pickup import enabled
-    from sheet_wrapper_supervision import catch_up_between_scrapes, catch_up_ordinary
+    from between_scrape_repairs import engineering_requests
+    from sheet_wrapper_supervision import catch_up_ordinary
+    return catch_up_ordinary(coordinator, JOB_SEARCH_ROOT, engineering_requests(database), lane='engineering')
 
-    with coordinator.store.connect() as db:
-        if coordinator.stop.is_set() or not enabled(db):
-            return {'state': 'SHEET_WRAPPER_PICKUP_PAUSED'}
-    with admit_ordinary_repairs(database) as scopes:
-        active = tuple(scope['request'] for scope in scopes if not scope['expired'])
-        if active:
-            return catch_up_ordinary(coordinator, JOB_SEARCH_ROOT, active)
-        for scope in scopes:
-            with coordinator.control_lock, coordinator.store.connect() as db:
-                if coordinator.stop.is_set() or not enabled(db):
-                    return {'state': 'SHEET_WRAPPER_PICKUP_PAUSED'}
-                jobs = job_database_path()
-                result = settle_published_after_deadline(
-                    JOB_SEARCH_ROOT, database, jobs, scope,
-                    lambda manifest, attempt: acknowledge_completion(coordinator, database, jobs, manifest, attempt))
-            if result['state'] != 'WORKFLOW_REPAIR_WINDOW_EXPIRED':
-                return result
-    if window_open(database):
-        return {'state': 'WAITING_FOR_WORKFLOW_REPAIR_WINDOW'}
-    return catch_up_between_scrapes(coordinator, JOB_SEARCH_ROOT, database)
+
+def ordinary_validation_tick(coordinator):
+    from between_scrape_repairs import engineering_requests
+    from job_search_helper.cli import state_path, storage_backend
+    from job_search_helper.runner import _load_environment
+    from ordinary_validation_lane import tick
+    _load_environment()
+    if (storage_backend() != 'sqlite' or os.environ.get('WRAPPER_WORKFLOW_REPAIR_PILOT') != 'ordinary'
+            or os.environ.get('WRAPPER_WORKFLOW_REPAIR_SOURCE', 'workflow') != 'workflow'
+            or os.environ.get('WRAPPER_SHEET_REQUEST_PICKUP', '1') != '1'):
+        return {'state': 'ORDINARY_VALIDATION_DISABLED'}
+    return tick(coordinator, JOB_SEARCH_ROOT, engineering_requests(state_path()))
 
 
 def supervise(coordinator, supervision=None, exit_process=os._exit, interval=1):
@@ -828,6 +817,10 @@ if __name__ == '__main__':
     COORDINATOR.start()
     SUPERVISION = build_supervision(COORDINATOR, recipe=RECIPE_ENROLLMENT)
     SUPERVISION.start()
+    if os.environ.get('WRAPPER_WORKFLOW_REPAIR_PILOT') == 'ordinary' and RECIPE_ENROLLMENT is None:
+        from ordinary_validation_lane import supervise as supervise_validation
+        threading.Thread(target=supervise_validation, args=(COORDINATOR, ordinary_validation_tick),
+                         name='ordinary-wrapper-validator', daemon=True).start()
 
     def shutdown(signum, frame):
         SUPERVISION.shutdown('Service signal ' + str(signum))

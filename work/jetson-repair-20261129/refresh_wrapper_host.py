@@ -25,8 +25,9 @@ POLICY = STATE / 'ordinary-wrapper-auto-qualification/provider-auto-qualificatio
 PENDING = POLICY.parent / 'host-refresh-pending.json'
 CLI = [str(PROJECT / '.venv/bin/python'), str(TOOLS / 'wrapper_task.py')]
 PRIOR = '657419c73060799b550206385a3a4969d8438742f98dd5de358185a1b59bbfdb'
-REVIEWED_MANIFEST = '6ce931f1957da2462a302966a45b9a0ac5cb965b0bf64bfe123199b29ba979c6'
+REVIEWED_MANIFEST = '059baac43e4eecca2e089435c8a9965bcf25ecc85e60a1c43814b2b074bd3a90'
 UNIT_HASH = '201a985896999b4ee0c484175ed9393be0576656b4781eb2ca16db9fb1ad2c28'
+MAINTENANCE_SCOPE = 'ordinary-wrapper-host-refresh'
 CAPS = ['successfactors-classic-v1', 'successfactors-modern-tiles-v1']
 sys.path[:0] = [str(PROJECT), str(PROJECT / 'src'), str(TOOLS)]
 
@@ -98,18 +99,29 @@ def run(*cmd):
     return subprocess.run(cmd, capture_output=True, check=True, text=True, timeout=30).stdout.strip()
 
 
+def repass_active():
+    for path in (STATE / 'repair-retry/workers').glob('*.lock'):
+        with closing_fd(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    return False
+
+
 def controls():
     with closing(sqlite3.connect((TASKS / 'tasks.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
         keys = ('sheet_wrapper_pickup_enabled', 'sheet_wrapper_pickup_scope', 'pilot_task',
-                'queue_enabled', 'campaign_enabled', 'autopilot_enabled', 'supervision_status')
+                'queue_enabled', 'campaign_enabled', 'autopilot_enabled', 'supervision_status',
+                'ordinary_validation_supervision')
         values = {k: json.loads(v) for k, v in db.execute(
-            'SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?,?)', keys)}
+            'SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?,?,?)', keys)}
         values['busy'] = any(db.execute(query).fetchone() for query in (
             "SELECT 1 FROM inference_receipts WHERE status IN ('DISPATCHING','UNCERTAIN') LIMIT 1",
-            "SELECT 1 FROM tasks WHERE json_extract(state,'$.status') IN ('RUNNING','QUEUED') LIMIT 1",
+            "SELECT 1 FROM tasks WHERE json_extract(state,'$.status') IN ('RUNNING','QUEUED','PAUSING') LIMIT 1",
             "SELECT 1 FROM receipts WHERE result IS NULL LIMIT 1",
-        )) or any(values.get(k) for k in ('pilot_task','queue_enabled','autopilot_enabled','campaign_enabled'))
-        if values.get('sheet_wrapper_pickup_scope') != 'ordinary' or type(values.get('sheet_wrapper_pickup_enabled')) is not bool:
+        )) or any(values.get(k) for k in ('pilot_task','queue_enabled','autopilot_enabled','campaign_enabled')) or repass_active()
+        if values.get('sheet_wrapper_pickup_scope') not in ('ordinary', MAINTENANCE_SCOPE) or type(values.get('sheet_wrapper_pickup_enabled')) is not bool:
             raise ValueError('Expected installed ordinary pickup controls.')
         return values
 
@@ -121,9 +133,13 @@ def idle_window(wait):
     while True:
         with ExitStack() as held:
             try:
-                for path in (STATE / 'scrape-first-pass/controller.lock', TASKS / 'ordinary-repair-supervision.lock'):
-                    lock = held.enter_context(path.open('a'))
+                controller = held.enter_context((STATE / 'scrape-first-pass/controller.lock').open('a'))
+                fcntl.flock(controller, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lanes = []
+                for filename in ('ordinary-repair-supervision.lock', 'ordinary-validator.lock'):
+                    lock = held.enter_context((TASKS / filename).open('a'))
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lanes.append(lock)
                 if latest.exists():
                     workflow = Path(json.loads(checked_file(latest))['workflow'])
                     if workflow.parent.parent != latest.parent or not re.fullmatch('run-[0-9a-f]{32}', workflow.parent.name):
@@ -137,7 +153,7 @@ def idle_window(wait):
             except BlockingIOError:
                 ready = False
             if ready:
-                yield lock
+                yield lanes
                 return
         if time.monotonic() >= deadline:
             raise RuntimeError('Idle window unavailable. No worker was stopped.')
@@ -171,27 +187,52 @@ def restart(raw):
     host_ready(raw)
 
 
-def set_pickup(enabled):
-    if controls()['sheet_wrapper_pickup_enabled'] != enabled:
-        run(*CLI, 'sheet-pickup-resume' if enabled else 'sheet-pickup-pause')
-    if controls()['sheet_wrapper_pickup_enabled'] != enabled:
-        raise RuntimeError('Could not verify ordinary pickup state.')
+def set_scope_hold(held):
+    """Quiesce only this enrollment. Keep the independently owned pickup flag untouched."""
+    from coordinator_store import Store
+    db_path = (TASKS / 'tasks.sqlite3').as_uri() + '?mode=rw'
+    with closing(sqlite3.connect(db_path, uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        result = db.execute("SELECT value FROM settings WHERE key='sheet_wrapper_pickup_scope'").fetchone()
+        scope = json.loads(result[0]) if result else None
+        desired = MAINTENANCE_SCOPE if held else 'ordinary'
+        if scope == desired:
+            return
+        if scope not in ('ordinary', MAINTENANCE_SCOPE):
+            raise ValueError('Operator changed pickup scope. It was preserved.')
+        db.execute("UPDATE settings SET value=? WHERE key='sheet_wrapper_pickup_scope'", (json.dumps(desired),))
+        Store._bump_control_generation(db)
 
 
-def heartbeat(lock):
-    # Leave pickup paused and allow the new scheduler to report one tick.
+def both_lanes_ready(values, since):
     from repair_companion import native_supervisor_ready
+    now = time.time()
+    lanes = (('supervision_status', 'engineering'), ('ordinary_validation_supervision', 'validation'))
+    for key, lane in lanes:
+        status = values.get(key) or {}
+        if status.get('updated_at', 0) < since or not native_supervisor_ready(status, now, lane):
+            return False
+        if lane == 'validation':
+            result = status.get('result') or {}
+            if not result.get('state') or result['state'] in {'ORDINARY_VALIDATION_RECHECK', 'ORDINARY_VALIDATION_DISABLED'}:
+                return False
+    return True
+
+
+def heartbeat(locks):
+    # Ordinary admission stays held while each scheduler independently reports a tick.
     start = time.time()
-    fcntl.flock(lock, fcntl.LOCK_UN)
+    for lock in reversed(locks):
+        fcntl.flock(lock, fcntl.LOCK_UN)
     try:
         for _ in range(120):
-            state = controls()['supervision_status']
-            if state.get('updated_at', 0) >= start and native_supervisor_ready(state, time.time()):
+            if both_lanes_ready(controls(), start):
                 return
             time.sleep(1)
-        raise RuntimeError('Native supervision did not confirm the upgraded host.')
+        raise RuntimeError('Engineering and validation did not both confirm the upgraded host.')
     finally:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX)
 
 
 def refresh(pin, *, apply, wait):
@@ -203,19 +244,19 @@ def refresh(pin, *, apply, wait):
         if target != release_policy(pin):
             raise ValueError('Runtime changed during idle wait.')
         raw, drop = checked_file(POLICY), checked_file(DROP)
-        original_enabled = controls()['sheet_wrapper_pickup_enabled']
+        control = controls()
         recovering = PENDING.exists()
+        if not recovering and control['sheet_wrapper_pickup_scope'] != 'ordinary':
+            raise ValueError('Another refresh owns the ordinary enrollment scope.')
         if recovering:
             saved = json.loads(checked_file(PENDING))
             original = saved['policy'].encode()
-            original_enabled = saved['pickup']
-            if (saved['release'] != pin or type(original_enabled) is not bool or sha(original) != PRIOR
+            if (saved['release'] != pin or saved.get('hold_scope') != MAINTENANCE_SCOPE or sha(original) != PRIOR
                     or raw not in (original, target) or drop not in (drop_bytes(original), drop_bytes(target))):
                 raise ValueError('Incomplete refresh journal differs from this release.')
         elif raw == target and drop == drop_bytes(target):
             host_ready(target)
-            from repair_companion import native_supervisor_ready
-            if not native_supervisor_ready(controls().get('supervision_status') or {}, time.time()):
+            if not both_lanes_ready(controls(), 0):
                 raise RuntimeError('Reviewed policy is installed. Native supervision heartbeat still pending.')
             print('Installed host already uses the reviewed policy.')
             return
@@ -230,25 +271,26 @@ def refresh(pin, *, apply, wait):
         if any(old_identity.get(field) != new_identity.get(field) for field in ('schema', 'device', 'inode', 'capabilities')):
             raise ValueError('Existing provider capabilities or directory identity changed.')
         if not recovering:
-            replace(PENDING, json.dumps(dict(release=pin, policy=original.decode(), pickup=original_enabled)).encode())
+            replace(PENDING, json.dumps(dict(release=pin, policy=original.decode(), hold_scope=MAINTENANCE_SCOPE)).encode())
         try:
-            set_pickup(False)
-            if controls()['busy']:
-                raise RuntimeError('Another task started. Service refresh deferred.')
+            set_scope_hold(True)
+            control = controls()
+            if control['busy'] or control['sheet_wrapper_pickup_scope'] != MAINTENANCE_SCOPE:
+                raise RuntimeError('Pickup changed or another task started. Service refresh deferred.')
             replace(POLICY, target)
             replace(DROP, drop_bytes(target))
             restart(target)
             if checked_file(POLICY) != target or checked_file(DROP) != drop_bytes(target):
                 raise RuntimeError('Refreshed policy or drop-in readback differs.')
             heartbeat(lock)
-            set_pickup(original_enabled)
+            set_scope_hold(False)
         except BaseException:
             if controls()['busy']:
                 raise RuntimeError(f'A task became active. Preserved pending checkpoint at {PENDING}.')
             replace(POLICY, original)
             replace(DROP, drop_bytes(original))
             restart(original)
-            set_pickup(original_enabled)
+            set_scope_hold(False)
             PENDING.unlink()
             raise
         PENDING.unlink()
@@ -257,7 +299,9 @@ def refresh(pin, *, apply, wait):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--apply', action='store_true')
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Measure the pinned source and prospective policy.')
+    mode.add_argument('--apply', action='store_true')
     ap.add_argument('--wait-seconds', type=int, default=3600)
     args = ap.parse_args()
     refresh(REVIEWED_MANIFEST, apply=args.apply, wait=args.wait_seconds)
