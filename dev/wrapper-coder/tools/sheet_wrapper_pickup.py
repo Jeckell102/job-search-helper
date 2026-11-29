@@ -311,6 +311,12 @@ def create_or_read(coordinator, row, identity):
                 evidence = dict(state.get('ordinary_failure_evidence') or {})
                 recent = (prior.get('ordinary_failure_evidence') or {}).get('prior_wrapper_attempts', [])
                 evidence['prior_wrapper_attempts'] = [*recent[-2:], ordinary_attempts.attempt_feedback(db, prior)]
+                tested = prior.get('prior_tested_candidate')
+                if tested:
+                    baseline = state['assignment_baseline']['manifest']
+                    evidence['previous_verified_candidate'] = {**tested, 'paths': {
+                        name: {k: v for k, v in info.items() if k != 'reference_diff' or baseline.get(name) == info['before']}
+                        for name, info in tested['paths'].items() if name in state['edit_scope']['paths']}}
                 state['ordinary_failure_evidence'] = evidence
         db.execute('INSERT INTO tasks VALUES (?,?)', (state['id'], json.dumps(state)))
         db.execute('INSERT INTO settings VALUES (?,?)', (key, json.dumps(state['id'])))

@@ -55,7 +55,7 @@ GROUP_REVIEWED_TOOLS = REVIEWED_TOOLS + (
 PROVIDER_REVIEWED_TOOLS = GROUP_REVIEWED_TOOLS + (
     'sheet_classic_provider.py', 'sheet_classic_regression.py', 'classic_wrapper_correction.py',
     'sheet_modern_provider.py', 'sheet_modern_regression.py', 'ordinary_validation_retry.py',
-    'between_scrape_repairs.py', 'repair_companion.py', 'ordinary_wrapper_attempts.py',
+    'between_scrape_repairs.py', 'repair_companion.py', 'ordinary_wrapper_attempts.py', 'stale_wrapper_candidate.py',
 )
 PROVIDER_RUNTIME = ('src/job_search_helper/successfactors.py', 'src/job_search_helper/discovery.py')
 REQUEST_FIELDS = frozenset({'cycle_id', 'company_id', 'source_revision', 'category',

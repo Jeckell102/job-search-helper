@@ -262,6 +262,10 @@ def _check_task(coordinator, project, task_id, request, *, pilot_request, ordina
     status = folder / 'status.json'
     previous = _read_json(status) if status.exists() else {}
     if ordinary:
+        from stale_wrapper_candidate import recover
+        refreshed = recover(coordinator, project, task_id, request, folder, previous)
+        if refreshed is not None:
+            return refreshed
         if previous.get('state') == 'VALIDATOR_UNAVAILABLE':
             from sheet_wrapper_auto_qualification import provider_allows_request
             from sheet_wrapper_rows import read_workflow_requests
