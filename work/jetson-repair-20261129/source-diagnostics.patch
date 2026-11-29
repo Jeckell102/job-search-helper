@@ -1,0 +1,151 @@
+--- a/src/job_search_helper/caterpillar.py
++++ b/src/job_search_helper/caterpillar.py
+@@ -41,8 +41,7 @@
+     root = ElementTree.fromstring(body)
+     jobs = []
+     for record in root.iter():
+-        tags = {child.tag.rsplit("}", 1)[-1].casefold() for child in record}
+-        if not tags.intersection({"job", "jobposting", "posting", "position"}):
++        if record.tag.rsplit("}", 1)[-1].casefold() not in {"job", "jobposting", "posting", "position"}:
+             continue
+         title = _child(record, "title", "jobtitle", "postingtitle")
+         req_id = _child(record, "id", "jobid", "requisitionid", "requisition")
+@@ -67,9 +66,13 @@
+     return jobs
+ 
+ 
++def accepts_source(careers_url):
++    return careers_url.rstrip("/") in {SOURCE.rstrip("/"), "https://careers.caterpillar.com"}
++
++
+ def fetch_caterpillar(careers_url, company_id, company, transport=None):
+     if (company_id != COMPANY_ID or company.casefold() != COMPANY.casefold()
+-            or careers_url.rstrip("/") not in {SOURCE.rstrip("/"), "https://careers.caterpillar.com"}):
++            or not accepts_source(careers_url)):
+         return Inventory("unsupported", [], "Caterpillar adapter received an unexpected company or source.", careers_url, "Caterpillar Careers")
+     client = transport or CareersTransport()
+     try:
+--- /dev/null
++++ b/src/job_search_helper/source_input_diagnostics.py
+@@ -0,0 +1,64 @@
++"""Compare retained partial scan inputs with the installed employer-specific adapter guards.
++
++Read-only. A mismatch calls for source/filters verification, without qualifying a
++repair, changing the company, or certifying an inventory.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import re
++from pathlib import Path
++import sqlite3
++
++from . import caterpillar, dematic
++
++
++def diagnose_sources(cycle):
++    findings = []
++    for company_id, item in cycle["companies"].items():
++        if item.get("stage") != "partial" or item.get("inventory_status") != "partial":
++            continue
++        source_fact = item.get("outcome_source_fact") or {}
++        source = item.get("requested_url")
++        if (source_fact.get("company_id") != company_id or source_fact.get("eligible") is not True
++                or source_fact.get("company_status") != "active" or not source
++                or source_fact.get("official_careers_url") != source or item.get("source_url") != source):
++            continue
++        if company_id == caterpillar.COMPANY_ID and item.get("company") == caterpillar.COMPANY:
++            accepts = caterpillar.accepts_source
++            issue = "caterpillar_adapter_rejects_configured_careers_url"
++        elif company_id == dematic.COMPANY_ID and item.get("company") == dematic.COMPANY:
++            accepts = dematic._is_demantic_board
++            issue = "dematic_adapter_rejects_configured_board_or_filters"
++        else:
++            continue
++        # The direct fetch can reject the configured input while the browser
++        # fallback reaches a challenge, stale link or rate limit. Those cases
++        # need their own disposition before a source-mismatch referral.
++        reason = item.get("reason", "").casefold()
++        restricted = re.search(r"\b(?:401|403|404|410|429)\b|captcha|human verification|access denied|"
++                               r"manual.review|authenticat|rate.limit|timed out|timeout", reason)
++        if reason and not restricted and not accepts(source):
++            findings.append({"company_id": company_id, "company": item["company"], "issue": issue,
++                             "requested_url": source, "source_revision": item.get("outcome_source_revision")})
++    return findings
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("database", type=Path)
++    parser.add_argument("cycle")
++    args = parser.parse_args()
++    connection = sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True)
++    try:
++        row = connection.execute("SELECT data FROM cycles WHERE id=?", (args.cycle,)).fetchone()
++    finally:
++        connection.close()
++    if row is None:
++        parser.error("Cycle does not exist")
++    print(json.dumps(diagnose_sources(json.loads(row[0])), indent=2))
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/test_caterpillar.py
++++ b/tests/test_caterpillar.py
+@@ -28,3 +28,16 @@
+     assert result.status == "blocked"
+     assert not result.jobs
+     assert "HTTP 403" in result.reason
++
++
++def test_caterpillar_preserves_individual_records_in_xml_feed():
++    xml = b'''<feed xmlns="urn:jobs"><jobs>
++      <job><id>r1</id><title>Engineer</title><joburl>https://careers.caterpillar.com/en/jobs/r1/</joburl>
++        <description>Engineering role in Peoria</description></job>
++      <job><id>r2</id><title>Trainer</title><joburl>https://careers.caterpillar.com/en/jobs/r2/</joburl>
++        <description>Training role in Aurora</description></job>
++    </jobs></feed>'''
++    result = fetch_inventory("Browser", "https://careers.caterpillar.com/", "COMP-0238", "Caterpillar", FakeTransport(xml))
++    assert result.status == "complete", result.reason
++    assert [(job["req_id"], job["description"]) for job in result.jobs] == [
++        ("r1", "Engineering role in Peoria"), ("r2", "Training role in Aurora")]
+--- /dev/null
++++ b/tests/test_source_input_diagnostics.py
+@@ -0,0 +1,35 @@
++from job_search_helper import dematic
++from job_search_helper.source_input_diagnostics import diagnose_sources
++
++
++def retained(url, stage="partial"):
++    return {"company": dematic.COMPANY, "stage": stage, "inventory_status": stage, "requested_url": url,
++            "source_url": url, "reason": "Direct adapter rejected configured source.", "outcome_source_revision": "abc", "outcome_source_fact": {
++                "company_id": dematic.COMPANY_ID, "eligible": True, "company_status": "active",
++                "official_careers_url": url}}
++
++
++def detect(item):
++    return diagnose_sources({"companies": {dematic.COMPANY_ID: item}})
++
++
++def test_keeps_country_filters_and_identifies_only_rejected_source():
++    url = "https://kiongroup.wd3.myworkdayjobs.com/KION_SCS?Country=example"
++    [issue] = detect(retained(url))
++    assert issue["issue"] == "dematic_adapter_rejects_configured_board_or_filters"
++    assert issue["requested_url"] == url
++    assert detect(retained(dematic.SOURCE)) == []
++
++
++def test_excludes_blocked_paused_and_wrong_employer():
++    url = dematic.SOURCE + "?Country=example"
++    assert detect(retained(url, stage="blocked")) == []
++    item = retained(url)
++    item["outcome_source_fact"]["company_status"] = "paused"
++    assert detect(item) == []
++    assert detect(dict(retained(url), company="Different Employer")) == []
++
++def test_explicit_access_failure_on_fallback_takes_precedence():
++    item = retained(dematic.SOURCE + "?Country=example")
++    item["reason"] = "Board URL was rejected. Browser fallback returned HTTP 403, human verification."
++    assert detect(item) == []

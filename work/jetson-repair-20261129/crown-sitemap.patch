@@ -1,0 +1,18 @@
+--- a/src/job_search_helper/successfactors.py
++++ b/src/job_search_helper/successfactors.py
+@@ -400,6 +400,15 @@
+ 
+ def _fetch_board(url, company_id, company, transport, *, strict, page_size=PAGE_SIZE, adaptive=False, continuation=None):
+     client=transport or CareersTransport(); jobs=[]; seen=set(); entries_all=[]
++    if (url, company_id, company) == (CROWN_SOURCE, 'COMP-0588', 'Crown Equipment'):
++        from .successfactors_sitemap import fetch_from_sitemap, read_sitemap_membership
++
++        def parse_crown(xml):
++            return read_sitemap_membership(xml, 'us-careers.crown.com', lambda path: path.rstrip('/').rsplit('/', 1)[-1])
++
++        return fetch_from_sitemap(url, company_id, company, client,
++                                  job_prefixes=('/job/', '/17West/job/', '/TheGoods/job/'),
++                                  parse=parse_crown)
+     if (url, company_id, company) == (ATS_CORPORATION_SOURCE, 'COMP-0573', 'ATS Corporation'):
+         from . import ats_sitemap_parser
+ 

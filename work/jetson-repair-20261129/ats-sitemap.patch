@@ -1,0 +1,15 @@
+--- a/src/job_search_helper/ats_job_path.py
++++ b/src/job_search_helper/ats_job_path.py
+@@ -1,5 +1,9 @@
+-"""Isolated model edit for ATS Corporation job paths."""
++"""Identify postings on ATS Corporation’s three employer-owned sitemap paths."""
+ import re
+-from collections.abc import Callable
+ 
+-classify_job_path: Callable[[str], str] | None = None
++
++def classify_job_path(path: str) -> str:
++    match = re.fullmatch(r"/(?:PA/|Comecer/)?job/[^/?#]+/([0-9]{4,24})/", path)
++    if not match:
++        raise ValueError("Unrecognized ATS Corporation job path.")
++    return match.group(1)
