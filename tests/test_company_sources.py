@@ -58,3 +58,17 @@ class SourceRepairs(unittest.TestCase):
         self.assertEqual(seen[0][1], entry["url"])
         self.assertEqual(browser.call_args.args[1], entry["url"])
         self.assertEqual(result.status, "complete")
+
+    def test_reliability_routes_guard_exact_identity_and_source(self):
+        ids = ('COMP-0110', 'COMP-0318', 'COMP-0537', 'COMP-0578', 'COMP-0605',
+               'COMP-0626', 'COMP-0654', 'COMP-0662', 'COMP-0664', 'COMP-0719', 'COMP-0799')
+        for company_id in ids:
+            with self.subTest(company_id=company_id):
+                entry = REPAIRS[company_id]
+                ats, url, note = repair_source('Browser', entry['expected_url'], company_id, entry['company'])
+                self.assertEqual((ats, url), (entry['ats'], entry['url']))
+                self.assertTrue(note)
+                self.assertEqual(repair_source('Browser', entry['expected_url'], company_id, 'Different employer'),
+                                 ('Browser', entry['expected_url'], ''))
+                self.assertEqual(repair_source('Browser', 'https://example.org/new', company_id, entry['company']),
+                                 ('Browser', 'https://example.org/new', ''))

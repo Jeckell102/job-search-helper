@@ -8,25 +8,31 @@
   "adapter": "src/job_search_helper/machinemetrics.py",
   "focused_tests": {
     "passed": 2,
-    "failed": 0
+    "failed": 0,
+    "command": "PYTHONPATH=src python -m pytest -q tests/test_machinemetrics.py",
+    "isolated_target": "/tmp/machinemetrics-installed-XPcDaT",
+    "isolated_import": "passed"
   },
   "installed_rereads": [
     {
       "pass": 1,
       "status": "failed",
       "jobs": 0,
-      "reason": "Careers page network/timeout failure; board discovery did not complete."
+      "reason": "Careers page network/timeout failure; board discovery did not complete.",
+      "target": "/tmp/machinemetrics-installed-XPcDaT"
     },
     {
       "pass": 2,
       "status": "failed",
       "jobs": 0,
-      "reason": "Careers page network/timeout failure; board discovery did not complete."
+      "reason": "Careers page network/timeout failure; board discovery did not complete.",
+      "target": "/tmp/machinemetrics-installed-XPcDaT"
     }
   ],
   "stable_installed_job_count": null,
   "completion": "blocked",
   "count_complete": false,
-  "blocker": "Installed terminal could not reach the official MachineMetrics careers page on either reread, so a stable inventory could not be established.",
+  "blocker": "The verified-TLS installed runtime could not reach the official MachineMetrics careers page on either fresh reread, so no posting IDs, counts, or descriptions were retrieved and a stable inventory could not be established.",
+  "next_step": "Retry twice from a runtime with outbound DNS/HTTPS access to https://www.machinemetrics.com/careers/; require complete identical posting IDs/counts and full descriptions, without disabling TLS or using Indeed/LinkedIn aggregators.",
   "shared_ledgers_edited": false
 }

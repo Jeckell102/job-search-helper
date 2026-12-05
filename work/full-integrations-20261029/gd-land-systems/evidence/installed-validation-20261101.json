@@ -7,20 +7,43 @@
   "official_source": "https://www.gd.com/careers/job-search?state=H4sIAAjv5GoAAx2KQQqAIBQFrxJv3QlaB23atfRLfPS3Sgu1QMS7Z%2B5mmClga4PEiEnpEQcbSY2hCsGzE8JEMBxEwm4ud7PPhJHw8vlIbPUfu%2FRzmYeVvR22HJO41quuGvUDfvIOQ2YAAAA%3D",
   "ats": "GD Land Systems",
   "scope_guard": "Explicit General Dynamics business-unit facet; every accepted listing must be labeled GD Land Systems.",
-  "validated_at": "2026-11-01T20:27:53Z",
+  "validated_at": "2026-11-01T22:00:00Z",
+  "implementation": {
+    "adapter": "src/job_search_helper/gd_land_systems.py",
+    "features": ["paced HTTP session", "bounded transient retries", "pagination validation", "atomic resumable detail checkpoint", "scoped membership reconciliation", "full-detail validation"]
+  },
   "focused_tests": {
     "command": "PYTHONPATH=src python -m pytest -q tests/test_gd_land_systems.py",
-    "result": "2 passed"
+    "result": "2 passed",
+    "resumed_at": "2026-11-01",
+    "warnings": "pytest cache writes were unavailable; tests themselves passed"
+  },
+  "install": {
+    "status": "source-target installed",
+    "target": "/tmp/gdls-installed-current",
+    "import_validation": "passed",
+    "note": "The repository's stale read-only src/job_search_helper.egg-info prevented a normal wheel from containing package files; validation used an isolated source-target install without modifying the repository artifact."
   },
   "installed_rereads": [
-    {"run": 1, "status": "blocked", "jobs": 0, "http_status": 403},
-    {"run": 2, "status": "blocked", "jobs": 0, "http_status": 403}
+    {"run": 1, "status": "failed", "jobs": 0, "http_status": null, "checkpoint": "/tmp/gdls-resume-20261101-a.json", "reason": "Network/timeout failure after bounded retries; failure occurred before discovery."},
+    {"run": 2, "status": "failed", "jobs": 0, "http_status": null, "checkpoint": "/tmp/gdls-resume-20261101-b.json", "reason": "Network/timeout failure after bounded retries; failure occurred before discovery."}
   ],
-  "terminal_blocker": "The official General Dynamics filtered careers route returned HTTP 403 on both installed normal rereads; a complete current GD Land Systems inventory and full descriptions cannot be established.",
+  "browser_observation": {
+    "status": "partial",
+    "jobs_visible": 53,
+    "pages_visible": 5,
+    "scope_label": "GD Land Systems",
+    "note": "Browser visibility is retained as corroborating evidence only and does not substitute for installed rereads."
+  },
+  "terminal_blocker": "Both resumed installed rereads failed before discovery with the same bounded network/timeout error; a complete current GD Land Systems inventory and full descriptions cannot be established.",
+  "next_step": "Retry both installed scans from a runtime with outbound DNS/HTTPS access to the official filtered GD route; require identical scoped posting IDs, stable page membership, and full descriptions before counting complete.",
+  "evidence_paths": {
+    "checkpoint": "work/full-integrations-20261029/gd-land-systems/CHECKPOINT.md",
+    "installed_validation": "work/full-integrations-20261029/gd-land-systems/evidence/installed-validation-20261101.json",
+    "report": "work/full-integrations-20261029/gd-land-systems/REPORT.md"
+  },
   "source_hashes": {
-    "src/job_search_helper/gd_land_systems.py": "0d48a11d205a360b0f6a737b276cbd13b5c9ccd2ca361ae2c1c988a513b50589",
-    "src/job_search_helper/ats.py": "6c8ef79da29ad8865d527711cf9ea14a266c8014e9e70540273dc73c86d438a2",
-    "src/job_search_helper/company_sources.py": "089b6af7bc462c1b24c156ccf643ab64ead7ee727dd1d6190f02ee3cb06f3350",
+    "src/job_search_helper/gd_land_systems.py": "313e8bd089c97e4ff2e415fa531571bb66b9a516a09677dd11884aff9d24ac46",
     "tests/test_gd_land_systems.py": "ca6276054eca61b076c3eeda620803a0a0a43294a6403519301aeb6abb476ed0"
   }
 }

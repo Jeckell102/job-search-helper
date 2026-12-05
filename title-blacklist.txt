@@ -243,7 +243,6 @@ material
 Cyber
 technical writer
 writer
-principal
 compliance
 (Clearance Required)
 saas
@@ -341,3 +340,13 @@ HR
 salesforce
 inside sales
 contract
+subcontracts
+finance
+technician
+ASIC
+councel
+clerk
+public relations
+laboratory
+mechanic
+contracts

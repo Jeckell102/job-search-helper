@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from job_search_helper.ats import (
     FetchError, HTTPResponse, HTTPTransport, _NoRedirect, _delay,
-    _safe_api_url, fetch_inventory, resolve_board, text,
+    _safe_api_url, fetch_inventory, outcome_failure, resolve_board, text,
+    validate_outcome_failure,
 )
 
 
@@ -40,6 +41,25 @@ class Transport:
 
 
 class ATSAdapterTests(unittest.TestCase):
+    def test_typed_failure_envelope_is_closed_and_reason_independent(self):
+        access = outcome_failure('access_denied', 'human_verification')
+        temporary = outcome_failure('temporary_transport', 'network_retry_exhausted')
+        self.assertEqual(access, validate_outcome_failure(access))
+        self.assertEqual(temporary, FetchError('failed', 'untrusted detail',
+                                                outcome_failure=temporary).outcome_failure)
+        for invalid in (
+            {**access, 'extra': 'no'},
+            {'schema': 'outcome-failure-v1', 'category': 'access_denied',
+             'evidence_code': 'network_retry_exhausted'},
+            {'schema': 'outcome-failure-v1', 'category': 'access_denied',
+             'evidence_code': 'x' * 65},
+            {'schema': 'outcome-failure-v1', 'category': 'access_denied',
+             'evidence_code': 'reason-derived'},
+        ):
+            self.assertIsNone(validate_outcome_failure(invalid))
+        with self.assertRaises(ValueError):
+            outcome_failure('schema_error', 'reason-derived')
+
     def test_avient_oracle_tenant_uses_wildcard_accept_only_for_that_host(self):
         class Response:
             status = 200
@@ -250,17 +270,27 @@ class ATSAdapterTests(unittest.TestCase):
         result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", t)
         self.assertEqual(result.status, "blocked")
 
-    def test_503_human_verification_never_retried(self):
+    def test_rate_limit_challenge_explains_browser_api_mismatch(self):
+        t = Transport([HTTPResponse(429, b"<html>Verify you are human</html>")])
+        result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", t)
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("rate-limit/challenge", result.reason)
+        self.assertIn("browser page may still be accessible", result.reason)
+        self.assertNotIn("Human verification detected;", result.reason)
+
+    def test_503_human_verification_uses_two_five_ten_second_ladder(self):
         class Opener:
             calls = 0
             def open(self, request, timeout):
                 self.calls += 1
                 raise HTTPError(request.full_url, 503, "Unavailable", {}, BytesIO(b"<html>CAPTCHA verification</html>"))
-        transport = HTTPTransport(sleep=lambda _: None)
+        delays = []
+        transport = HTTPTransport(interval=0, sleep=delays.append)
         transport.opener = Opener()
         result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", transport)
         self.assertEqual(result.status, "blocked")
-        self.assertEqual(transport.opener.calls, 1)
+        self.assertEqual(transport.opener.calls, 4)
+        self.assertEqual([delay for delay in delays if delay], [2.0, 5.0, 10.0])
 
     def test_transport_transient_retries_are_bounded(self):
         class Opener:
@@ -273,20 +303,69 @@ class ATSAdapterTests(unittest.TestCase):
         transport.opener = Opener()
         result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", transport)
         self.assertEqual(result.status, "failed")
+        self.assertEqual(result.outcome_failure,
+                         outcome_failure('temporary_transport', 'retryable_http_status'))
         self.assertEqual(transport.opener.calls, 3)
         self.assertEqual(delays.count(8), 2)
 
-    def test_transport_permission_failure_not_retried(self):
+    def test_rate_limit_challenge_uses_two_five_ten_second_ladder(self):
+        class Response:
+            status = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, _limit): return b"{}"
+
+        class Opener:
+            calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                if self.calls < 4:
+                    raise HTTPError(request.full_url, 429, "Rate limit", {},
+                                    BytesIO(b"<html>Verify you are human</html>"))
+                return Response()
+
+        delays = []
+        transport = HTTPTransport(interval=0, sleep=delays.append)
+        transport.opener = Opener()
+        result = transport.get("https://api.ashbyhq.com/posting-api/job-board/acme/job/abc")
+        self.assertEqual(result.status, 200)
+        self.assertEqual(transport.opener.calls, 4)
+        self.assertEqual([delay for delay in delays if delay], [2.0, 5.0, 10.0])
+
+    def test_rate_limit_challenge_stops_after_ten_second_retry(self):
+        class Opener:
+            calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                raise HTTPError(request.full_url, 429, "Rate limit", {},
+                                BytesIO(b"<html>Verify you are human</html>"))
+
+        delays = []
+        transport = HTTPTransport(interval=0, sleep=delays.append)
+        transport.opener = Opener()
+        result = transport.get("https://api.ashbyhq.com/posting-api/job-board/acme/job/abc")
+        self.assertEqual(result.status, 429)
+        self.assertEqual(transport.opener.calls, 4)
+        self.assertEqual([delay for delay in delays if delay], [2.0, 5.0, 10.0])
+
+    def test_transport_permission_failure_uses_two_five_ten_second_ladder(self):
         class Opener:
             calls = 0
             def open(self, request, timeout):
                 self.calls += 1
                 raise HTTPError(request.full_url, 403, "Forbidden", {}, BytesIO(b"denied"))
-        transport = HTTPTransport(sleep=lambda _: None)
+        delays = []
+        transport = HTTPTransport(interval=0, sleep=delays.append)
         transport.opener = Opener()
         result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", transport)
         self.assertEqual(result.status, "blocked")
-        self.assertEqual(transport.opener.calls, 1)
+        self.assertEqual(result.outcome_failure,
+                         outcome_failure('access_denied', 'public_access_denied'))
+        self.assertEqual(transport.opener.calls, 4)
+        self.assertEqual([delay for delay in delays if delay], [2.0, 5.0, 10.0])
 
     def test_ordinary_html_error_is_partial(self):
         result = fetch_inventory("Ashby", "https://jobs.ashbyhq.com/acme", "C", "Acme", Transport([HTTPResponse(200, b"<html>Down for maintenance</html>")]))

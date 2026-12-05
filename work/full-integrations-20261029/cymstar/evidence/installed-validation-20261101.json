@@ -7,13 +7,34 @@
   "ats": "ADP",
   "source_url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?client=cymstar&ccId=19000101_000001&cid=d1bbed86-b8f3-4234-bd7b-d96e7853d0dc&lang=en_US",
   "installed_normal_pipeline": {
+    "installation": {
+      "wheel_attempt": "failed: build isolation could not resolve setuptools because outbound DNS is unavailable",
+      "isolated_source_target": "/tmp/cymstar-installed-source-resume-20261101",
+      "isolated_import": "passed; imported job_search_helper from the isolated target"
+    },
     "rereads": [
-      {"attempt": 1, "status": "failed", "jobs": 0, "reason": "ADP listing page 1: Network/timeout failure after bounded retries."},
-      {"attempt": 2, "status": "failed", "jobs": 0, "reason": "ADP listing page 1: Network/timeout failure after bounded retries."}
+      {
+        "attempt": 1,
+        "status": "failed",
+        "jobs": 0,
+        "source_url": "https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions?cid=d1bbed86-b8f3-4234-bd7b-d96e7853d0dc&ccId=19000101_000001&lang=en_US",
+        "full_descriptions": false,
+        "reason": "ADP listing page 1: Network/timeout failure after bounded retries."
+      },
+      {
+        "attempt": 2,
+        "status": "failed",
+        "jobs": 0,
+        "source_url": "https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions?cid=d1bbed86-b8f3-4234-bd7b-d96e7853d0dc&ccId=19000101_000001&lang=en_US",
+        "full_descriptions": false,
+        "reason": "ADP listing page 1: Network/timeout failure after bounded retries."
+      }
     ],
-    "stable_job_count": null
+    "stable_job_count": null,
+    "gate_passed": false
   },
   "focused_tests": {"command": "PYTHONPATH=src python -m pytest -q tests/test_cymstar.py tests/test_adp.py tests/test_company_sources.py", "passed": 26, "failed": 0},
-  "terminal_blocker": "Live ADP public listing endpoint was unreachable from the installed normal pipeline on two consecutive rereads; inventory completeness and stable count cannot be established.",
+  "terminal_blocker": "The installed source-target pipeline reached the verified employer-scoped ADP endpoint on both rereads, but outbound DNS/HTTPS access failed before listing discovery. Complete inventory, full descriptions, and stable count remain unproven.",
+  "next_step": "From a network-enabled runtime, rerun the installed normal pipeline twice against the exact ADP source, require complete full descriptions and identical requisition IDs/counts, then update the shared completion ledger only if both passes succeed.",
   "validated_at": "2026-11-01"
 }

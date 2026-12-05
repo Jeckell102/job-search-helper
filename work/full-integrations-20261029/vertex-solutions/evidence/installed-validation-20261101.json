@@ -4,16 +4,52 @@
   "validated_at": "2026-11-01",
   "official_source": "https://www.vertexsolutions.com/careers/",
   "ats": "Indeed employer dashboard",
-  "source_finding": "The official careers page exposes View Open Positions linking to an Indeed employer-management dashboard; no public employer-scoped listing feed was established.",
   "adapter": "src/job_search_helper/vertex_solutions.py",
-  "focused_tests": {"count": 3, "passed": 3, "runner": "direct focused function invocation via .venv/bin/python", "pytest_note": "pytest executable is not installed in the workspace"},
-  "installed_normal_pipeline": [
-    {"pass": 1, "status": "failed", "job_count": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."},
-    {"pass": 2, "status": "failed", "job_count": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."}
+  "reused_work": [
+    "Existing guarded official-source adapter",
+    "Existing three focused tests",
+    "Fail-closed handling for a non-public Indeed employer-management dashboard"
+  ],
+  "source_policy": {
+    "tls_verification": "enabled",
+    "aggregators_accepted": false,
+    "indeed_dashboard_accepted_as_inventory": false,
+    "reason": "The official page's Indeed destination is an employer-management dashboard, not a public employer-scoped listing feed."
+  },
+  "focused_tests": {
+    "count": 3,
+    "passed": 3,
+    "runner": "python -m pytest -q tests/test_vertex_solutions.py",
+    "isolated_target_tested": true
+  },
+  "isolated_install": {
+    "target": "/tmp/vertex-solutions-installed-20261101-resume",
+    "method": "source-target package staging",
+    "import": "passed; imported job_search_helper.vertex_solutions from the target"
+  },
+  "installed_full_inventory_rereads": [
+    {
+      "pass": 1,
+      "target": "/tmp/vertex-solutions-installed-20261101-resume",
+      "entrypoint": "fetch_inventory",
+      "status": "failed",
+      "job_count": 0,
+      "full_descriptions": 0,
+      "reason": "Verified company source repair: https://www.vertexsolutions.com/careers/. Careers page network/timeout failure; board discovery did not complete."
+    },
+    {
+      "pass": 2,
+      "target": "/tmp/vertex-solutions-installed-20261101-resume",
+      "entrypoint": "fetch_inventory",
+      "status": "failed",
+      "job_count": 0,
+      "full_descriptions": 0,
+      "reason": "Verified company source repair: https://www.vertexsolutions.com/careers/. Careers page network/timeout failure; board discovery did not complete."
+    }
   ],
   "terminal_status": "blocked",
   "counted_complete": false,
-  "blocker": "Live DNS/network access to the official careers page was unavailable in both installed rereads; the Indeed employer dashboard is not a public employer-scoped inventory source.",
-  "stable_installed_job_count": null,
+  "blocker": "Both installed rereads failed before official-source discovery because the runtime could not reach the official careers page. Stable inventory and full descriptions remain unverified.",
+  "next_step": "From a runtime with outbound DNS/HTTPS access to www.vertexsolutions.com, rerun the isolated installed target twice. Require a complete stable company-scoped inventory with identical posting IDs/counts and non-empty full descriptions; do not use Indeed's employer dashboard or aggregators.",
   "shared_completion_ledgers_edited": false
 }

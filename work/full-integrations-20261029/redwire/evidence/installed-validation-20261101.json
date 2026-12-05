@@ -3,33 +3,82 @@
   "company": "Redwire",
   "status": "blocked",
   "counted_complete": false,
-  "official_source": "https://careers.rdw.com/jobs/search",
-  "source_evidence": "Redwire's official careers site links to the careers.rdw.com employer-scoped search portal. The portal is hosted on the Clinch career-site platform and publishes paginated listings with JSON-LD JobPosting detail records.",
-  "adapter": "Redwire careers (Clinch)",
+  "official_source_sets": [
+    "https://careers.rdw.com/jobs/search",
+    "https://jobs.jobvite.com/edgeautonomy-careers/jobs"
+  ],
+  "source_evidence": "Redwire publishes separate official Space and Defense Tech career boards. Space is the employer-scoped Clinch search with JSON-LD JobPosting details; Defense Tech is the employer-scoped Jobvite board. Completion requires both inventories to be current and fully retrieved in both rereads.",
+  "adapter": "Redwire careers (Space + Defense Tech)",
   "focused_tests": {
     "command": "PYTHONPATH=src python -m pytest -q tests/test_redwire.py",
-    "result": "3 passed"
+    "result": "4 passed"
+  },
+  "official_source_verification": {
+    "status": "verified",
+    "official_site": "https://rdw.com/about/",
+    "official_site_careers_link": "https://careers.rdw.com",
+    "official_newsroom": "https://rdw.com/newsroom/redwire-announces-sunsetting-of-edge-autonomy-brand-and-new-organizational-structure-to-align-with-market-opportunities-for-accelerated-growth/",
+    "defense_board_label": "Redwire Defense Tech Careers",
+    "aggregators_used": false,
+    "notes": "The official site links Join Our Team to careers.rdw.com; Redwire's newsroom describes Edge Autonomy's integration into Redwire Defense Tech; the Jobvite board is labeled Redwire Defense Tech Careers."
+  },
+  "install": {
+    "status": "succeeded",
+    "method": "isolated source-target install",
+    "path": "/tmp/redwire-resume-installed-20261101-src",
+    "verification": "Installed import and Redwire dispatcher symbols resolved.",
+    "wheel_attempt": {
+      "path": "/tmp/redwire-resume-installed-20261101",
+      "status": "blocked",
+      "reason": "Build attempted with --no-build-isolation and failed because the repository's pre-existing UNKNOWN.egg-info artifact is read-only."
+    }
   },
   "installed_rereads": [
     {
       "attempt": 1,
       "status": "blocked",
       "jobs": 0,
-      "reason": "Redwire careers page blocked (HTTP 202).",
-      "waf_action": "challenge"
+      "reason": "Space board discovery failed with Careers page network/timeout failure; Defense Tech inventory was not established.",
+      "space_status": "failed",
+      "defense_status": "partial",
+      "run_type": "prior installed run"
     },
     {
       "attempt": 2,
       "status": "blocked",
       "jobs": 0,
-      "reason": "Redwire careers page blocked (HTTP 202).",
-      "waf_action": "challenge"
+      "reason": "Space board discovery failed with Careers page network/timeout failure; Defense Tech inventory was not established.",
+      "space_status": "failed",
+      "defense_status": "partial",
+      "run_type": "prior installed run"
+    },
+    {
+      "attempt": 3,
+      "status": "partial",
+      "jobs": 0,
+      "reason": "Installed normal pipeline failed before public discovery: Careers page network/timeout failure; board discovery did not complete. Defense Tech inventory was not established.",
+      "space_status": "failed",
+      "defense_status": "partial",
+      "run_type": "resume installed source-target run",
+      "elapsed_seconds": 0.02
+    },
+    {
+      "attempt": 4,
+      "status": "partial",
+      "jobs": 0,
+      "reason": "Installed normal pipeline failed before public discovery: Careers page network/timeout failure; board discovery did not complete. Defense Tech inventory was not established.",
+      "space_status": "failed",
+      "defense_status": "partial",
+      "run_type": "resume installed source-target run",
+      "elapsed_seconds": 0.0
     }
   ],
-  "terminal_blocker": "Both installed normal-pipeline rereads were stopped by the public CloudFront AWS WAF challenge before listing discovery; stable inventory count could not be established.",
+  "terminal_blocker": "Both resume installed normal-pipeline rereads failed before public discovery because the careers hosts were unreachable in the current runtime; stable inventory across both official source sets could not be established.",
   "validated_at": "2026-11-01",
   "notes": [
     "No completion ledger was edited.",
-    "Redwire remains uncounted complete until a live installed reread can retrieve and recheck the employer-scoped inventory."
+    "Redwire remains uncounted complete until both official source sets can be fully retrieved and rechecked in two successful installed rereads.",
+    "Resume work and exact attempts are documented in REPORT.md and CHECKPOINT.md.",
+    "Shared completion ledgers were not edited."
   ]
 }

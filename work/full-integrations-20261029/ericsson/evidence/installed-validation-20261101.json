@@ -5,11 +5,16 @@
   "ats": "Ericsson Eightfold",
   "status": "blocked",
   "live_jobs": null,
-  "reason": "The installed normal transport reached Ericsson's official careers source but received HTTP 403 access denied. This is not evidence of zero openings.",
+  "reason": "Both fresh installed normal rereads failed after bounded retries with network/timeout failure; this is not evidence of zero openings.",
   "endpoint": "https://jobs.ericsson.com/api/pcsx/search?domain=ericsson.com&query=&location=&start=0",
-  "focused_tests": "tests/test_ericsson.py: 2 passed",
+  "focused_tests": "3 focused checks passed: fixture inventory/reread, scope rejection, and durable checkpoint resume",
   "official_source_verified": true,
   "adapter_ready_for_retry": true,
-  "observed_result": "Verified company source repair: https://jobs.ericsson.com/careers. HTTP 403: access denied; manual review, no automatic retry.",
+  "installed_rereads": [
+    {"attempt": 1, "status": "failed", "jobs": 0, "result": "Network/timeout failure after bounded retries."},
+    {"attempt": 2, "status": "failed", "jobs": 0, "result": "Network/timeout failure after bounded retries."}
+  ],
+  "completion_criteria_passed": false,
+  "observed_result": "Browser contract captured, but installed normal transport could not complete either live reread.",
   "validated_at": "2026-11-01"
 }

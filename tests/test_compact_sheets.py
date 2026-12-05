@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from job_search_helper.repository import MemoryRepository, GoogleRepository, SCHEMAS
+from job_search_helper.repository import (MemoryRepository, GoogleRepository, SCHEMAS,
+                                           RepositoryError, ReviewFieldsChangedError)
 from job_search_helper.sqlite_repository import SQLiteRepository
 from job_search_helper.sheets_sync import SheetsSynchronizer
 from job_search_helper.sheet_profile import COMPACT_PROFILE, COMPACT_SCHEMAS, prune_local_only_delivery
@@ -40,6 +41,62 @@ class CompactSheetsTests(unittest.TestCase):
         self.assertEqual(row['Recheck Limit'], 5)
         self.assertEqual(self.local.status()['conflicts'], 0)
 
+    def add_sheet_job(self, index=2, **changes):
+        for header, value in job('sheet-job', **changes).items():
+            if header in COMPACT_SCHEMAS['Job History']:
+                self.service.set_cell('Job History', index, header, value)
+
+    def test_pull_imports_sheet_only_job_and_preserves_existing_local_fields(self):
+        tab = 'Job History'
+        self.add_sheet_job(**{'Added to Opportunities?': 'No', 'Review Status': 'Reviewed',
+                              'Review Notes': 'My notes', 'Rejection Reason': 'My reason'})
+        url = 'https://jobs.example.com/linked-job'
+        self.service.set_cell(tab, 2, 'Official Job URL', cell={
+            'userEnteredValue': {'stringValue': 'Posting'},
+            'effectiveValue': {'stringValue': 'Posting'}, 'hyperlink': url,
+        })
+        self.service.set_cell(tab, 1, 'Location', 'Unrelated remote update')
+        with patch.object(self.remote, 'read_rows', wraps=self.remote.read_rows) as read_rows:
+            self.assertEqual(self.sync.pull()[tab]['imported'], 1)
+            self.assertEqual(self.sync.pull()[tab]['imported'], 0)
+            read_rows.assert_called_once()
+            self.assertEqual(list(read_rows.call_args.args[1]), [3])
+        rid, row = self.local.matches(tab, {'Job Key': 'sheet-job'})[0]
+        self.assertEqual(row['Official Job URL'], url)
+        self.assertEqual(row['Review Notes'], 'My notes')
+        self.assertEqual(row['Rejection Reason'], 'My reason')
+        self.assertEqual(row['Review Status'], 'Reviewed')
+        self.assertEqual(row['Source Hash'], '')
+        self.assertEqual(self.local.baseline(tab, rid), row)
+        self.assertEqual(self.local.db.execute(
+            'SELECT value FROM manual_choices WHERE tab=? AND row_id=?', (tab, rid)).fetchone(), ('No',))
+        [(_, existing)] = self.local.matches(tab, {'Job Key': 'job-1'})
+        self.assertEqual(existing['Location'], 'Ohio')
+        self.assertEqual(existing['Current Snapshot'], 'large snapshot')
+        self.assertEqual(self.local.status()['pending_cells'], 0)
+        self.assertEqual(self.remote.metrics['write_requests'], 0)
+
+    def test_pull_retries_if_sheet_job_changes_between_reads(self):
+        tab = 'Job History'
+        self.add_sheet_job(**{'Review Notes': 'Old note'})
+        read_rows = self.remote.read_rows
+
+        def edit_before_first_full_read(tab, numbers, **options):
+            self.service.set_cell(tab, 2, 'Review Notes', 'Updated note')
+            return read_rows(tab, numbers, **options)
+
+        with patch.object(self.remote, 'read_rows', side_effect=edit_before_first_full_read) as read:
+            self.assertEqual(self.sync.pull()[tab]['imported'], 1)
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.local.matches(tab, {'Job Key': 'sheet-job'})[0][1]['Review Notes'],
+                         'Updated note')
+
+    def test_pull_cannot_create_job_from_incomplete_sheet_row(self):
+        self.add_sheet_job(**{'Official Job URL': ''})
+        with self.assertRaisesRegex(RepositoryError, 'cannot import incomplete Sheet row 3'):
+            self.sync.pull()
+        self.assertEqual(self.local.matches('Job History', {'Job Key': 'sheet-job'}), [])
+
     def test_compact_key_upgrade_keeps_same_sheet_row_and_user_choice(self):
         self.local.commit([upgrade_operation()])
         self.service.set_cell('Job History', 1, 'Added to Opportunities?', 'No')
@@ -64,6 +121,42 @@ class CompactSheetsTests(unittest.TestCase):
         self.assertNotIn('Current Snapshot', self.remote.read('Job History')[0])
         self.assertEqual(len(self.local.read('Job Evidence')), 2)
         self.assertEqual(self.local.status()['pending_cells'], 0)
+
+    def test_stale_review_date_cannot_block_jobs_or_company_dates(self):
+        self.local.commit([operation(**{'Last Evaluated': 'old review'})])
+        self.sync.publish_batch()
+        self.local.commit([operation(**{'Last Evaluated': 'new review', 'Last Checked': 'today'}),
+            {'tab': 'Companies', 'identity': {'Company ID': 'COMP-1'},
+             'values': {'Last Checked': 'today'}}])
+        self.service.set_cell('Job History', 1, 'Last Evaluated', '')
+        self.sync.pull()
+        self.assertEqual(self.sync.publish_batch()['published_rows'], 2)
+        self.assertEqual(self.remote.read('Job History')[0]['Last Evaluated'], 'new review')
+        self.assertEqual(self.remote.read('Companies')[0]['Last Checked'], 'today')
+        self.assertEqual(self.local.status()['pending_cells'], 0)
+
+    def test_stale_output_does_not_weaken_manual_choice_or_note_guards(self):
+        for field, value in [('Added to Opportunities?', 'No'), ('Review Notes', 'My new note')]:
+            with self.subTest(field=field):
+                self.local.commit([operation(**{'Last Evaluated': 'new review',
+                                                'Review Notes': 'Generated note'})])
+                self.service.set_cell('Job History', 1, field, value)
+                with self.assertRaises(ReviewFieldsChangedError):
+                    self.sync.publish_batch()
+                self.assertEqual(self.remote.read('Job History')[0]['Last Evaluated'], '')
+                self.assertEqual(self.remote.read('Job History')[0][field], value)
+                self.service.set_cell('Job History', 1, field,
+                                      'Pending' if field == 'Added to Opportunities?' else '')
+
+    def test_scoped_review_publication_still_checks_output_preconditions(self):
+        self.local.commit([operation(**{'Last Evaluated': 'old review'})])
+        self.sync.publish_batch()
+        self.local.commit([operation(**{'Last Evaluated': 'new review'})])
+        self.service.set_cell('Job History', 1, 'Last Evaluated', '')
+        rid = self.local.matches('Job History', {'Job Key': 'job-1'})[0][0]
+        with self.assertRaises(ReviewFieldsChangedError):
+            self.sync.publish_batch(row_scope={('Job History', rid): {'Last Evaluated'}})
+        self.assertEqual(self.remote.read('Job History')[0]['Last Evaluated'], '')
 
     def test_old_queue_flags_pruned_without_erasing_records_or_visible_work(self):
         with self.local.transaction():

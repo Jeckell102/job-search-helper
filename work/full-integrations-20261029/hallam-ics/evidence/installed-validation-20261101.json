@@ -3,16 +3,34 @@
   "company": "Hallam-ICS",
   "requested_careers_url": "https://www.hallam-ics.com/careers",
   "official_source": "https://secure7.saashr.com/ta/6211585.careers?CareersSearch=&career_portal_id=4915719&ein_id=118982210&lang=en-US",
-  "ats": "SaaShr",
+  "ats": "SaaShr/UKG Ready",
   "validation_date": "2026-11-01",
+  "validation_run": "resume-20261101",
+  "request_contract": {
+    "anonymous_session": "Cookie-backed in-memory session; no credentials, profile, application, or shell/session bypass requests",
+    "listing": "GET the pinned tenant board, following only same-host /ta/6211585.careers pages with career_portal_id=4915719 and ein_id=118982210",
+    "detail": "GET same-tenant links carrying a job selector; identity and non-empty public description are required",
+    "bounds": {"max_pages": 100, "max_jobs": 5000, "retry_attempts": 3, "pacing_seconds": 0.4},
+    "termination": "pagination queue must exhaust without repeats; a second full inventory reread must equal the first",
+    "resume": "normal BrowserProgress store records discovered links, successful details, and failed missing-detail attempts for subsequent runs"
+  },
+  "install": {
+    "status": "isolated writable target installed",
+    "target": "/tmp/hallam-ics-installed-20261101",
+    "command": "cp -a checkout /tmp/job-search-helper-hallam-src-20261101 && python -m pip install --no-build-isolation --no-deps --target /tmp/hallam-ics-installed-20261101 /tmp/job-search-helper-hallam-src-20261101",
+    "status_detail": "wheel build and isolated target installation succeeded from a writable temporary source copy; the checkout build/ directory is read-only",
+    "note": "The installed rereads used only the isolated package target and did not import the stale virtual-environment package."
+  },
   "focused_tests": {
-    "command": "PYTHONPATH=src python -m unittest tests.test_hallam_ics -v",
+    "command": "PYTHONPATH=/tmp/hallam-ics-installed-20261101 .venv/bin/python -m unittest tests.test_hallam_ics -v",
     "status": "passed",
-    "tests": 2
+    "tests": 3
   },
   "installed_normal_pipeline": [
-    {"pass": 1, "status": "failed", "jobs": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."},
-    {"pass": 2, "status": "failed", "jobs": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."}
+    {"pass": 1, "status": "failed", "jobs": 0, "elapsed_seconds": 3.01, "reason": "Verified company source repair succeeded; SaaShr network/timeout failure after bounded retries before public-board discovery.", "source_url": "https://secure7.saashr.com/ta/6211585.careers?CareersSearch=&career_portal_id=4915719&ein_id=118982210&lang=en-US", "full_descriptions": false},
+    {"pass": 2, "status": "failed", "jobs": 0, "elapsed_seconds": 3.01, "reason": "Verified company source repair succeeded; SaaShr network/timeout failure after bounded retries before public-board discovery.", "source_url": "https://secure7.saashr.com/ta/6211585.careers?CareersSearch=&career_portal_id=4915719&ein_id=118982210&lang=en-US", "full_descriptions": false}
   ],
-  "conclusion": "Not complete and not counted. The installed adapter and routing are present and focused tests pass, but both live normal-pipeline rereads were blocked by the execution environment's inability to resolve/connect to secure7.saashr.com. No stable job count was established."
+  "gate": {"passed": false, "required": "two successful installed full-inventory rereads with full descriptions and stable counts", "observed_inventory_counts": [0, 0], "stable_count_proven": false},
+  "conclusion": "BLOCKED — not complete and not counted. The installed adapter and routing are present; focused tests pass; both installed normal-pipeline rereads failed after bounded retries before public-board discovery because secure7.saashr.com could not be reached. Full inventory and descriptions were not established.",
+  "precise_next_step": "From a network-enabled runtime, rerun the installed command twice against the pinned tenant. Require both passes to return complete, enumerate all same-tenant detail links, retrieve non-empty full descriptions for every posting, and reproduce the identical inventory on the adapter reread before counting Hallam-ICS."
 }

@@ -6,9 +6,29 @@
   "requested_careers_url": "https://jobs.saic.com/?bid=5081",
   "official_source": "https://jobs.saic.com/search/jobs",
   "ats": "SAIC TalentBrew",
+  "official_source_recheck": {
+    "checked_at": "2026-11-01",
+    "careers_landing": "https://jobs.saic.com/?bid=5081",
+    "inventory_route": "https://jobs.saic.com/search/jobs",
+    "observation": "Official SAIC TalentBrew careers and search pages rendered; no parent or aggregator source was accepted."
+  },
+  "implementation": {
+    "source_scope": "Exact SAIC company board only; application and alert routes rejected.",
+    "browser_session": "One Playwright browser context is reused for listing pagination, detail pages, and the final inventory reread.",
+    "challenge_detection": "HTTP 401/403/429 and HTTP-200 challenge HTML are blocked; challenge pages are never converted to an empty inventory.",
+    "pacing": "0.2 second detail pacing with at most three navigation attempts and bounded exponential cooldown for transient 408/429/5xx responses.",
+    "pagination": "Pinned /search/jobs and /search/jobs/in?page=N routes with page-size, URL-host, identity, duplicate, and final inventory reconciliation checks.",
+    "resumability": "Validated detail records are persisted through BrowserProgress and reused only when source, listing entry, company, posting ID, and non-empty description all match."
+  },
   "focused_tests": {
-    "command": "PYTHONPATH=src .venv/bin/python -m unittest -v tests.test_saic tests.test_company_sources",
-    "result": "8 passed"
+    "command": "PYTHONPATH=/tmp/saic-installed .venv/bin/python -m unittest -v tests.test_saic tests.test_company_sources",
+    "result": "10 passed",
+    "installed_target": "/tmp/saic-installed/job_search_helper"
+  },
+  "install": {
+    "status": "isolated_source_target_validated",
+    "path": "/tmp/saic-installed-current-JQAq16/job_search_helper",
+    "normal_wheel_attempt": "blocked by unrelated read-only repository build/ artifact"
   },
   "installed_normal_pipeline": {
     "rereads": [
@@ -16,21 +36,23 @@
         "attempt": 1,
         "status": "blocked",
         "jobs": 0,
-        "reason": "SAIC public careers page returned HTTP 403 before listing discovery.",
-        "elapsed_seconds": 1.0
+        "reason": "Official SAIC TalentBrew route returned HTTP 403 before listing discovery.",
+        "navigation_reached": true,
+        "tls_verification": true
       },
       {
         "attempt": 2,
         "status": "blocked",
         "jobs": 0,
-        "reason": "SAIC public careers page returned HTTP 403 before listing discovery.",
-        "elapsed_seconds": 0.9
+        "reason": "Official SAIC TalentBrew route returned HTTP 403 before listing discovery.",
+        "navigation_reached": true,
+        "tls_verification": true
       }
     ],
-    "stable_job_count": null
+    "stable_job_count": null,
+    "inventory_exhausted": false
   },
-  "commit": "71f5524",
-  "terminal_blocker": "The official SAIC TalentBrew listing endpoint returned HTTP 403 on two consecutive installed browser-pipeline rereads. Inventory completeness and a stable job count cannot be established, so SAIC is not counted complete.",
+  "terminal_blocker": "The installed browser reached the official TalentBrew route but both fresh sessions were denied HTTP 403 before listing discovery. The earlier non-elevated launch failure was bypassed only by elevated execution; TLS and human-verification safeguards were not bypassed. SAIC is blocked and is not counted complete.",
   "shared_completion_ledgers": "not edited",
   "validated_at": "2026-11-01"
 }

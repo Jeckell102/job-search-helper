@@ -1,13 +1,23 @@
-# BAE Systems, Inc. (COMP-0073) checkpoint
+# BAE Systems, Inc. (COMP-0073) checkpoint — 2026-11-01 (resumed)
 
-Terminal status: **blocked; not counted complete**.
+## Terminal outcome
+
+BAE Systems, Inc. is **blocked and not complete**.
 
 - Official source: `https://jobs.baesystems.com/global/en/`
-- ATS/source: Phenom, `https://jobs.baesystems.com/global/en/search-results`
-- Focused adapter/routing tests: 50 passed (`tests/test_phenom.py`, `tests/test_phenom_reconciliation.py`, `tests/test_raytheon_canonical.py`).
-- Installed reread 1: listing reached 2,071; detail reconciliation reached 200/2,071 without a terminal result.
-- Installed reread 2: listing reached 2,071; bounded normal-pipeline run exited 124 before a terminal result.
-- Stable installed job count: not established.
-- Evidence: `evidence/installed-validation-20261101.json`
+- Verified BAE1US Phenom board: `https://jobs.baesystems.com/global/en/search-results`
+- Implementation: shared Phenom adapter provides paced dynamic pagination, full detail retrieval, inventory reconciliation, and atomic resumable progress under `phenom_detail_v1`.
+- Focused tests: **30 passed** (`tests/test_bae_systems.py` and `tests/test_phenom.py`).
+- Prior isolated installed artifact: `/tmp/bae-installed`.
+- Resumed isolated target: **succeeded** at `/tmp/bae-resume-installed-20261101`; `job_search_helper` imported from that target.
+- Resumed installed reread 1: **failed before discovery**, 0 jobs, due `Phenom public session network failure`.
+- Resumed installed reread 2: **failed before discovery**, 0 jobs, due the same network failure.
+- Stable installed inventory and full descriptions: **not established**.
+- Completion: **blocked; not counted complete**.
+- Shared completion ledgers: **not edited**.
 
-The source is reachable, but the installed normal pipeline cannot complete the full live detail reconciliation in the verification window. Do not count BAE complete until a terminal `complete` inventory is produced by two stable rereads.
+Evidence: `evidence/installed-validation-20261101.json`
+
+## Precise next step
+
+From a runtime with outbound DNS/HTTPS access to `jobs.baesystems.com`, rerun the installed normal pipeline twice against the verified board. Require two terminal `complete` results with the same posting-ID set, stable count, and a non-empty full description for every posting before changing completion state.

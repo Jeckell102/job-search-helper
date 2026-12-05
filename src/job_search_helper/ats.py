@@ -50,6 +50,7 @@ MAX_GREENHOUSE_BOARD_BYTES = 64 * 1024 * 1024
 PAGE_SIZE = 100
 MAX_PAGES = 200
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+CHALLENGE_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
 def is_workday_host(host: str | None) -> bool:
@@ -61,7 +62,7 @@ def is_icims_host(host: str | None) -> bool:
 
 
 def is_oracle_host(host: str | None) -> bool:
-    return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*\.fa\.(?:us[0-9]+|ocs)\.oraclecloud\.com", host or ""))
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*\.fa\.(?:us[0-9]+|em[0-9]+|ocs)\.oraclecloud\.com", host or ""))
 
 
 def is_board_host(host: str | None) -> bool:
@@ -89,6 +90,11 @@ class Inventory:
     ats: str = ""
     browser_pending_urls: list[str] = field(default_factory=list)
     browser_discovery_incomplete: bool = False
+    browser_fallback_allowed: bool = True
+    # M3-only bounded machine evidence. It deliberately never belongs in the
+    # F6 inventory payload, frozen plan, or publication receipt.
+    outcome_failure: dict | None = None
+    verified_zero: str | None = None
 
 
 @dataclass
@@ -99,10 +105,148 @@ class HTTPResponse:
 
 
 class FetchError(Exception):
-    def __init__(self, status: str, reason: str):
+    def __init__(self, status: str, reason: str, *, outcome_failure=None):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.outcome_failure = validate_outcome_failure(outcome_failure)
+
+
+_OUTCOME_FAILURE_SCHEMA = 'outcome-failure-v1'
+ACQUIRETM_PAGINATION_CODE = 'acquiretm_updatepanel_premature_read'
+ACQUIRETM_REFRESH_TIMEOUT_MS = 12_000
+BREEZY_EMBRAER_HEADING_CODE = 'breezy_embraer_brand_heading'
+CROWN_LISTING_RANGE_CODE = 'successfactors_crown_listing_range_missing'
+ATS_LISTING_RANGE_CODE = 'successfactors_ats_listing_range_missing'
+SUCCESSFACTORS_TILE_LISTING_CODE = 'successfactors_tile_listing_unhandled'
+ATS_CORPORATION_SOURCE = 'https://jobs.atsautomation.com/search/?createNewAlert=false&q=&locationsearch=&optionsFacetsDD_brand=&optionsFacetsDD_country=&optionsFacetsDD_location=&optionsFacetsDD_lang='
+_OUTCOME_FAILURE_CODES = {
+    'adapter_regression': frozenset({'unsupported_public_ats_link', 'unhandled_public_job_links',
+                                     SUCCESSFACTORS_TILE_LISTING_CODE}),
+    'access_denied': frozenset({'human_verification', 'public_access_denied'}),
+    'temporary_transport': frozenset({'network_retry_exhausted', 'retryable_http_status'}),
+    'pagination_regression': frozenset({ACQUIRETM_PAGINATION_CODE, CROWN_LISTING_RANGE_CODE, ATS_LISTING_RANGE_CODE}),
+    'full_description_regression': frozenset({BREEZY_EMBRAER_HEADING_CODE}),
+}
+
+
+def _acquiretm_pagination_evidence(value):
+    counts = {'page', 'advertised_total', 'first_page_count', 'refreshed_page_count'}
+    timing = {'premature_elapsed_ms', 'refreshed_elapsed_ms'}
+    identity = {'first_page_ids_sha256', 'premature_page_ids_sha256', 'refreshed_page_ids_sha256'}
+    if (type(value) is not dict or set(value) != counts | timing | identity
+            or any(type(value[key]) is not int for key in counts | timing)
+            or any(not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key])
+                   for key in identity)):
+        return None
+    if (value['page'] != 2 or min(value['first_page_count'], value['refreshed_page_count']) < 1
+            or not value['first_page_count'] + value['refreshed_page_count'] <= value['advertised_total'] <= 10_000
+            or not 0 <= value['premature_elapsed_ms'] <= value['refreshed_elapsed_ms'] <= ACQUIRETM_REFRESH_TIMEOUT_MS
+            or value['first_page_ids_sha256'] != value['premature_page_ids_sha256']
+            or value['first_page_ids_sha256'] == value['refreshed_page_ids_sha256']):
+        return None
+    return dict(value)
+
+
+def _breezy_embraer_heading_evidence(value):
+    required = {'company_id', 'company', 'board', 'advertised_total', 'stable_listing',
+                'detail_failure_count', 'affected_identity_sha256'}
+    if (type(value) is not dict or set(value) != required
+            or value.get('company_id') != 'COMP-0634' or value.get('company') != 'Embraer'
+            or value.get('board') != 'https://embraer.breezy.hr/'
+            or type(value.get('advertised_total')) is not int or not 1 <= value['advertised_total'] <= 10_000
+            or value.get('stable_listing') is not True
+            or type(value.get('detail_failure_count')) is not int
+            or not 1 <= value['detail_failure_count'] <= value['advertised_total']
+            or not isinstance(value.get('affected_identity_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', value['affected_identity_sha256'])):
+        return None
+    return dict(value)
+
+
+def _successfactors_tile_evidence(value):
+    urls = {'source', 'board', 'continuation'}
+    counts = {'advertised_total', 'first_page_count', 'continuation_count'}
+    hashes = {'first_page_sha256', 'continuation_sha256'}
+    if (type(value) is not dict or set(value) != urls | counts | hashes
+            or any(not isinstance(value[key], str) or len(value[key]) > 512 for key in urls)
+            or any(type(value[key]) is not int for key in counts)
+            or any(not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key]) for key in hashes)):
+        return None
+    source, board, continuation = (value[key] for key in ('source', 'board', 'continuation'))
+    match = re.fullmatch(r'(https://(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*)(?:/|/search/)', source)
+    total = value['advertised_total']
+    if (match is None or board != match[1] + '/search/'
+            or value['first_page_count'] != 25 or not 25 < total <= 50
+            or value['continuation_count'] != total - 25
+            or continuation != match[1] + '/tile-search-results/?q=&sortColumn=referencedate&sortDirection=desc&startrow=25'
+            or value['first_page_sha256'] == value['continuation_sha256']):
+        return None
+    return dict(value)
+
+
+def validate_outcome_failure(value):
+    """Return one exact bounded failure envelope, otherwise ``None``.
+
+    Reasons and exception text deliberately do not participate: only explicit
+    reviewed constructors may attach an allowlisted machine code.
+    """
+    if not isinstance(value, dict):
+        return None
+    schema, category, code = (value.get('schema'), value.get('category'),
+                              value.get('evidence_code'))
+    if (schema != _OUTCOME_FAILURE_SCHEMA or not isinstance(category, str)
+            or not isinstance(code, str) or len(code) > 64
+            or not code or not code.isascii()
+            or code not in _OUTCOME_FAILURE_CODES.get(category, ())):
+        return None
+    envelope = {'schema': schema, 'category': category, 'evidence_code': code}
+    if code == SUCCESSFACTORS_TILE_LISTING_CODE:
+        evidence = _successfactors_tile_evidence(value.get('evidence'))
+        if evidence is None:
+            return None
+        envelope['evidence'] = evidence
+    if code == ACQUIRETM_PAGINATION_CODE:
+        evidence = _acquiretm_pagination_evidence(value.get('evidence'))
+        if evidence is None:
+            return None
+        envelope['evidence'] = evidence
+    if code in (CROWN_LISTING_RANGE_CODE, ATS_LISTING_RANGE_CODE):
+        if code == ATS_LISTING_RANGE_CODE:
+            company_id, board = 'COMP-0573', ATS_CORPORATION_SOURCE
+        else:
+            company_id = 'COMP-0588'
+            board = 'https://us-careers.crown.com/search/?createNewAlert=false&q=&locationsearch='
+        evidence = value.get('evidence')
+        if (type(evidence) is not dict
+                or set(evidence) != {'company_id', 'board', 'listing_count', 'listing_sha256'}
+                or evidence['company_id'] != company_id or evidence['board'] != board
+                or type(evidence['listing_count']) is not int
+                or not 1 <= evidence['listing_count'] <= 2500
+                or not isinstance(evidence['listing_sha256'], str)
+                or re.fullmatch(r'[0-9a-f]{64}', evidence['listing_sha256']) is None):
+            return None
+        envelope['evidence'] = dict(evidence)
+    if code == BREEZY_EMBRAER_HEADING_CODE:
+        evidence = _breezy_embraer_heading_evidence(value.get('evidence'))
+        if evidence is None:
+            return None
+        envelope['evidence'] = evidence
+    return envelope if set(value) == set(envelope) else None
+
+
+def outcome_failure(category, evidence_code, *, evidence=None):
+    """Construct an allowlisted envelope for the reviewed common branches."""
+    envelope = {
+        'schema': _OUTCOME_FAILURE_SCHEMA, 'category': category,
+        'evidence_code': evidence_code,
+    }
+    if evidence is not None:
+        envelope['evidence'] = evidence
+    result = validate_outcome_failure(envelope)
+    if result is None:
+        raise ValueError('Outcome failure code is not allowlisted.')
+    return result
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -234,11 +378,24 @@ def _safe_api_url(url: str) -> None:
                        and ericsson_query.get("domain") == ["ericsson.com"]
                        and ericsson_query.get("hl") == ["en"]
                        and re.fullmatch(r"[1-9][0-9]{0,15}", ericsson_query.get("position_id", [""])[0] or ""))
-    gdls_search = (parsed.hostname == "www.gd.com" and parsed.path == "/careers/job-search"
-                   and set(parse_qs(parsed.query)) == {"state"}
-                   and len(parse_qs(parsed.query).get("state", [])) == 1
-                   and parse_qs(parsed.query).get("state", [""])[0])
-    if (parsed.scheme != "https" or (parsed.hostname not in API_HOSTS and not workday and not icims and not adp and not paylocity and not taleo and not bamboohr and not ukg and not oracle and not wordpress_careers and not xtend_detail and not psi_search and not kratos_search and not panasonic and not trakstar_rss and not breezy and not shopify and not dayforce and not digitalrecruiters and not hibob and not kontron_api and not kuka_api and not hrsmart and not radd and not exyn and not dsi and not csod_search and not csod_detail and not ericsson_search and not ericsson_detail and not gdls_search and not sick_search and not sick_detail)
+    from .gd_land_systems import safe_public_path as gdls_safe_public_path
+    gdls_search = gdls_safe_public_path(parsed)
+    hughes_query = parse_qs(parsed.query, keep_blank_values=True)
+    hughes_jobs = (parsed.hostname == "jobs.echostar.com"
+                   and parsed.path == "/api/jobs"
+                   and not parsed.fragment
+                   and hughes_query.get("tags4") == ["Hughes"]
+                   and len(hughes_query.get("page", [])) == 1
+                   and hughes_query.get("page", [""])[0].isdigit()
+                   and 1 <= int(hughes_query["page"][0]) <= 1000
+                   and set(hughes_query) == {"tags4", "page"})
+    massvirtual_feed = (parsed.hostname == "recruiting.paylocity.com"
+                        and parsed.path == "/recruiting/v2/api/feed/jobs/2df5ac23-47b5-4c64-b536-e7f04caf6ffe"
+                        and not parsed.query and not parsed.fragment)
+    dover = (parsed.hostname == "app.dover.com" and not parsed.query and not parsed.fragment
+             and (parsed.path == "/jobs/scytherobotics"
+                  or bool(re.fullmatch(r"/Scythe%20Robotics/careers/[0-9a-f-]{36}/[A-Za-z0-9%_-]+", parsed.path))))
+    if (parsed.scheme != "https" or (parsed.hostname not in API_HOSTS and not workday and not icims and not adp and not paylocity and not taleo and not bamboohr and not ukg and not oracle and not wordpress_careers and not xtend_detail and not psi_search and not kratos_search and not panasonic and not trakstar_rss and not breezy and not shopify and not dayforce and not digitalrecruiters and not hibob and not kontron_api and not kuka_api and not hrsmart and not radd and not exyn and not dsi and not csod_search and not csod_detail and not ericsson_search and not ericsson_detail and not gdls_search and not sick_search and not sick_detail and not hughes_jobs and not massvirtual_feed and not dover)
             or parsed.username or parsed.password or parsed.port not in (None, 443)):
         raise FetchError("unsupported", "Only pinned official HTTPS API endpoints are allowed.")
     if parsed.hostname in {"l87m8knomj-dsn.algolia.net", "fs-4627.my.salesforce-sites.com"} and not (ublox_algolia or ublox_detail):
@@ -279,6 +436,14 @@ def _challenge(response: HTTPResponse, *, expect_html: bool = False) -> bool:
     headers = {str(key).lower(): str(value).lower() for key, value in response.headers.items()}
     return expect_html and ("awswafcookiedomainlist" in preview
                             or "x-amzn-waf-action" in headers)
+
+
+def _challenge_reason(response: HTTPResponse) -> str:
+    """Describe an endpoint challenge without claiming the browser page is blocked."""
+    if response.status == 429:
+        return ("Public job endpoint returned a rate-limit/challenge response; "
+                "the browser page may still be accessible; manual review required.")
+    return "Human verification challenge detected on the public job endpoint; manual review required."
 
 
 class HTTPTransport:
@@ -354,7 +519,11 @@ class HTTPTransport:
             raise FetchError('unsupported', 'HiBob permits only the verified anonymous company routing header and public GET endpoints.')
         from .taleo import is_taleo_host
         from .ukg import is_ukg_host, SEARCH as UKG_SEARCH
-        expect_html = ((is_ukg_host(parsed_url.hostname) and not parsed_url.path.endswith(UKG_SEARCH)) or is_icims_host(parsed_url.hostname) or parsed_url.hostname == "recruiting.paylocity.com" or (parsed_url.hostname == "jobs.sick.com" and parsed_url.path.startswith("/usa/job/"))
+        expect_html = ((is_ukg_host(parsed_url.hostname) and not parsed_url.path.endswith(UKG_SEARCH))
+                       or is_icims_host(parsed_url.hostname)
+                       or parsed_url.hostname == "recruiting.paylocity.com"
+                       or (parsed_url.hostname == "jobs.sick.com" and parsed_url.path.startswith("/usa/job/"))
+                       or parsed_url.hostname == "app.dover.com"
                        or (parsed_url.hostname or "").endswith(".breezy.hr")
                        or (is_taleo_host(parsed_url.hostname) and parsed_url.path != "/careersection/rest/jobboard/searchjobs"))
         response_limit = (MAX_GREENHOUSE_BOARD_BYTES if payload is None
@@ -362,7 +531,9 @@ class HTTPTransport:
                           and re.fullmatch(r"/v1/boards/[A-Za-z0-9_-]+/jobs", parsed_url.path)
                           and parsed_url.query == "content=true" else MAX_RESPONSE_BYTES)
         body = (urlencode(payload).encode("utf-8") if form else json.dumps(payload).encode("utf-8")) if payload is not None else None
-        for attempt in range(3):
+        attempt = 0
+        challenge_retry = 0
+        while True:
             with self._rate_lock:
                 self.sleep(max(0.0, self.interval - (time.monotonic() - self.last_request)))
                 self.last_request = time.monotonic()
@@ -394,16 +565,28 @@ class HTTPTransport:
                 result = HTTPResponse(exc.code, error_body, dict(exc.headers))
             except (URLError, TimeoutError, socket.timeout, ConnectionError, HTTPException):
                 if attempt == 2:
-                    raise FetchError("failed", "Network/timeout failure after bounded retries.") from None
+                    raise FetchError(
+                        "failed", "Network/timeout failure after bounded retries.",
+                        outcome_failure=outcome_failure(
+                            'temporary_transport', 'network_retry_exhausted')) from None
                 self.sleep(float(2 ** attempt))
                 continue
-            if result.status in (401, 403) or _challenge(result, expect_html=expect_html):
+            challenged = _challenge(result, expect_html=expect_html)
+            blocked = result.status in (401, 403) or challenged
+            if blocked and challenge_retry < len(CHALLENGE_RETRY_DELAYS):
+                self.sleep(CHALLENGE_RETRY_DELAYS[challenge_retry])
+                challenge_retry += 1
+                continue
+            if blocked:
                 return result
             if result.status in RETRY_STATUSES and attempt < 2:
                 self.sleep(_delay(result.headers, attempt))
+                attempt += 1
                 continue
             return result
-        raise FetchError("failed", "Request did not complete.")
+        raise FetchError(
+            "failed", "Request did not complete.",
+            outcome_failure=outcome_failure('temporary_transport', 'network_retry_exhausted'))
 
 
 class _TextParser(HTMLParser):
@@ -565,9 +748,17 @@ def _json(url: str, transport: Any, payload: dict | None = None) -> Any:
     if not isinstance(response, HTTPResponse):
         raise FetchError("failed", "Transport must return HTTPResponse.")
     if _challenge(response):
-        raise FetchError("blocked", "Human verification detected; manual review required.")
+        raise FetchError(
+            "blocked", _challenge_reason(response),
+            outcome_failure=outcome_failure('access_denied', 'human_verification'))
     if response.status in (401, 403):
-        raise FetchError("blocked", f"HTTP {response.status}: access denied; manual review, no automatic retry.")
+        raise FetchError(
+            "blocked", f"HTTP {response.status}: access denied; manual review, no automatic retry.",
+            outcome_failure=outcome_failure('access_denied', 'public_access_denied'))
+    if response.status in RETRY_STATUSES:
+        raise FetchError(
+            "failed", f"HTTP {response.status}; inventory unavailable, not evidence of closure.",
+            outcome_failure=outcome_failure('temporary_transport', 'retryable_http_status'))
     if not 200 <= response.status < 300:
         message = ("Redirect refused; verify the official board URL." if 300 <= response.status < 400
                    else f"HTTP {response.status}; inventory unavailable, not evidence of closure.")
@@ -577,7 +768,9 @@ def _json(url: str, transport: Any, payload: dict | None = None) -> Any:
     except (UnicodeDecodeError, json.JSONDecodeError):
         preview = response.body[:8192].decode("utf-8", "replace").lower()
         if any(marker in preview for marker in ("captcha", "verify you are human", "cf-chl-", "human verification")):
-            raise FetchError("blocked", "Human verification detected; manual review required.") from None
+            raise FetchError(
+                "blocked", _challenge_reason(response),
+                outcome_failure=outcome_failure('access_denied', 'human_verification')) from None
         raise FetchError("partial", "API returned non-JSON data; inventory completeness unknown.") from None
 
 
@@ -742,15 +935,60 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
             reason="Missing Official Careers URL; add the employer's careers page or ATS board URL.",
         )
 
+    if company_id == 'COMP-0594' and company == 'Tennant Company' and careers_url == 'https://jobs.tennantco.com/' and ats == "SuccessFactors":
+        from .successfactors import ClassicBoard, fetch_classic
+        board = ClassicBoard('COMP-0594', 'Tennant Company', 'https://jobs.tennantco.com/')
+        return fetch_classic(board, careers_url, company_id, company, discovery_transport or transport)
+    if company_id == 'COMP-0737' and company == 'Vicor' and careers_url == 'https://careers.vicorpower.com/?locale=en_US' and ats == 'SuccessFactors / official careers':
+        from .successfactors import fetch_vicor
+        return fetch_vicor(careers_url, company_id, company, discovery_transport or transport)
+    if company_id == 'COMP-0620' and company == 'Teradyne' and careers_url in ('https://jobs.teradyne.com/', 'https://jobs.teradyne.com/?locale=en_US', 'https://jobs.teradyne.com/?locale=ja_JP') and ats == 'SuccessFactors':
+        from .successfactors import fetch_successfactors
+        return fetch_successfactors(careers_url, company_id, company, discovery_transport or transport)
+    if company_id == 'COMP-0618' and company == 'Lincoln Electric' and careers_url == 'https://jobs.lincolnelectric.com/' and ats == 'SuccessFactors':
+        from .successfactors import ClassicBoard, fetch_classic
+        return fetch_classic(ClassicBoard('COMP-0618', 'Lincoln Electric', 'https://jobs.lincolnelectric.com/', adaptive=True), careers_url, company_id, company, discovery_transport or transport)
+    if company_id == 'COMP-0775' and company == 'FuelCell Energy' and careers_url == 'https://careers.fuelcellenergy.com/' and ats == 'SuccessFactors':
+        from .successfactors import fetch_modern
+        return fetch_modern(careers_url, company_id, company, discovery_transport or transport)
+    if company_id == 'COMP-0571' and company.casefold() == 'bosch rexroth':
+        from .bosch_rexroth import fetch_bosch_rexroth
+        return fetch_bosch_rexroth(careers_url, company_id, company, transport,
+                                  progress_factory=progress_factory)
+
+    # HPE's current first-party Networking landing page explicitly combines
+    # Aruba and Juniper.  It is useful source-discovery evidence, but it is
+    # not an Aruba-only inventory.  Keep this company fail-closed until HPE
+    # exposes a verified Aruba-only landing/search scope.
+    if (company_id == "COMP-0132" and company.casefold() == "hpe aruba networking"
+            and careers_url.rstrip("/") in {
+                "https://careers.hpe.com/us/en/networking",
+                "https://careers.hpe.com/us/en/HPE-juniper-networking",
+            }):
+        return Inventory(
+            "unsupported",
+            reason=("HPE's current Networking careers page combines Aruba and "
+                    "Juniper; no Aruba-only public inventory or verified filter "
+                    "was established, so parent/division jobs are not assigned."),
+            source_url=careers_url,
+            ats=ats,
+        )
+
     # These first-party HTML adapters precede generic ATS discovery. Keep the
     # caller's HTML transport when supplied, including for fixture replays.
     html_transport = discovery_transport if discovery_transport is not None else transport
     if careers_url.rstrip("/") == "https://www.kuka.com/en-us/company/careers":
         from .kuka import fetch_kuka
         return fetch_kuka(careers_url, company_id, company, html_transport)
+    if company_id == "COMP-0281" and company.casefold() == "blues":
+        from .blues import fetch_blues
+        return fetch_blues(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0437" and company.casefold() == "garmin":
         from .garmin import fetch_garmin
         return fetch_garmin(careers_url, company_id, company, transport or html_transport)
+    if company_id == "COMP-0247" and company.casefold() == "omron automation":
+        from .omron import fetch_omron
+        return fetch_omron(careers_url, company_id, company, transport or html_transport)
     if company_id == "COMP-0174" and company.casefold() == "quantum systems usa":
         from .quantum_systems import fetch_quantum_systems
         return fetch_quantum_systems(careers_url, company_id, company, transport or html_transport)
@@ -771,10 +1009,13 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         return fetch_annapolis_micro(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0397" and company.casefold() == "hallam-ics":
         from .saashr import fetch_saashr
-        return fetch_saashr(careers_url, company_id, company, html_transport)
+        return fetch_saashr(careers_url, company_id, company, html_transport, progress_factory=progress_factory)
     if careers_url == "https://www.haivision.com/about/careers/":
         from .haivision import fetch_haivision
         return fetch_haivision(careers_url, company_id, company, html_transport)
+    if company_id == "COMP-0487" and company.casefold() == "vislink technologies":
+        from .vislink import fetch_vislink
+        return fetch_vislink(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0166" and company.casefold() == "black river systems company":
         from .black_river import fetch_black_river
         return fetch_black_river(careers_url, company_id, company, html_transport)
@@ -796,6 +1037,9 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if company_id == "COMP-0489" and company.casefold() == "glenair":
         from .glenair import fetch_glenair
         return fetch_glenair(careers_url, company_id, company, html_transport)
+    if company_id == "COMP-0449" and company.casefold() == "ierus technologies":
+        from .ierus import fetch_ierus
+        return fetch_ierus(careers_url, company_id, company, transport or html_transport)
     if company_id == "COMP-0491" and company.casefold() == "fischer connectors":
         from .fischer_connectors import fetch_fischer_connectors
         return fetch_fischer_connectors(careers_url, company_id, company, html_transport)
@@ -826,15 +1070,23 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if company_id == "COMP-0302" and company.casefold() == "deployable technologies":
         from .deployable import fetch_deployable
         return fetch_deployable(careers_url, company_id, company, html_transport)
+    if company_id == "COMP-0470" and company.casefold() == "rapiddeploy":
+        from .rapiddeploy import fetch_rapiddeploy
+        return fetch_rapiddeploy(careers_url, company_id, company, transport or HTTPTransport())
     if company_id == "COMP-0248" and company.casefold() == "dematic":
         from .dematic import fetch_dematic
         return fetch_dematic(careers_url, company_id, company, transport or HTTPTransport())
+    if company_id == "COMP-0011" and company.casefold() == "general dynamics information technology":
+        from .gdit import fetch_gdit
+        return fetch_gdit(careers_url, company_id, company, transport or HTTPTransport())
     if company_id == "COMP-0278" and company.casefold() == "machinemetrics":
         from .machinemetrics import fetch_machinemetrics
         return fetch_machinemetrics(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0348" and company.casefold() == "videoray":
+        from .discovery import CareersTransport
         from .videoray import fetch_videoray
-        return fetch_videoray(careers_url, company_id, company, transport or HTTPTransport())
+        return fetch_videoray(careers_url, company_id, company, transport or HTTPTransport(),
+                              html_transport or CareersTransport())
     if company_id == "COMP-0240" and company.casefold() == "komatsu":
         from .komatsu import fetch_komatsu
         return fetch_komatsu(careers_url, company_id, company, transport or discovery_transport or HTTPTransport())
@@ -846,7 +1098,9 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         return fetch_mak(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0136" and company.casefold() == "ericsson":
         from .ericsson import fetch_ericsson
-        return fetch_ericsson(careers_url, company_id, company, html_transport)
+        # Ericsson's verified Eightfold contract is JSON API traffic, not the
+        # HTML careers-page discovery transport.
+        return fetch_ericsson(careers_url, company_id, company, transport or HTTPTransport())
     if company_id == "COMP-0403" and company.casefold() == "south shore controls":
         from .south_shore_controls import fetch_south_shore_controls
         return fetch_south_shore_controls(careers_url, company_id, company, html_transport)
@@ -886,9 +1140,6 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if company_id == "COMP-0440" and company.casefold() == "ducommun":
         from .ducommun import fetch_ducommun
         return fetch_ducommun(careers_url, company_id, company, html_transport)
-    if company_id == "COMP-0200" and company.casefold() == "symbotic":
-        from .symbotic import fetch_symbotic
-        return fetch_symbotic(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0272" and company.casefold() == "sick":
         from .sick import fetch_sick
         return fetch_sick(careers_url, company_id, company, transport or HTTPTransport())
@@ -901,6 +1152,9 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if company_id == "COMP-0180" and company.casefold() == "ascent aerosystems":
         from .gusto import fetch_gusto
         return fetch_gusto(careers_url, company_id, company, html_transport)
+    if company_id == "COMP-0182" and company.casefold() == "aero systems west":
+        from .aero_systems_west import fetch_aero_systems_west
+        return fetch_aero_systems_west(careers_url, company_id, company, html_transport)
 
     discovery_note = ""
     if company_id == "COMP-0287" and company.casefold() == "one stop systems":
@@ -977,7 +1231,9 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         return fetch_dsi_innovations(careers_url, company_id, company, html_transport)
     if company_id == "COMP-0378" and company.casefold() == "redwire":
         from .redwire import fetch_redwire
-        return fetch_redwire(careers_url, company_id, company, html_transport)
+        return fetch_redwire(careers_url, company_id, company, html_transport,
+                             discovery_transport=discovery_transport,
+                             progress_factory=progress_factory)
     if company_id == "COMP-0467" and company.casefold() == "dtc, a codan company":
         from .dtc_codan import fetch_dtc_codan
         return fetch_dtc_codan(careers_url, company_id, company, discovery_transport or transport)
@@ -1027,7 +1283,16 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if careers_url == 'https://www.comrod.com/about/careers/':
         from .comrod import fetch_comrod
         return fetch_comrod(careers_url, company_id, company, discovery_transport)
-    if careers_url in {'https://careers.ses.com/search/?createNewAlert=false&q=&locationsearch=&optionsFacetsDD_customfield3=&optionsFacetsDD_customfield5=', 'https://careers.belden.com/search/?q=', 'https://jobs.hii-tsd.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://careers.leonardodrs.com/go/All-Jobs/8131200/', 'https://careers.thalesdsi.com/search/?q=', 'https://jobs.ametek.com/go/Abaco/8908500/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.deere.com/successfactors/search/?q=&locationsearch=', 'https://jobs.deere.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.teradyne.com/Universal-Robots/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://komatsu.jobs/viewalljobs/'}:
+    if careers_url == 'https://jobs.teradyne.com/MiR/search/':
+        from .successfactors import fetch_successfactors
+        return fetch_successfactors(careers_url, company_id, company, discovery_transport)
+    if careers_url == 'https://us-careers.crown.com/search/?createNewAlert=false&q=&locationsearch=':
+        from .successfactors import fetch_successfactors
+        return fetch_successfactors(careers_url, company_id, company, discovery_transport)
+    if careers_url in {'https://careers.ses.com/search/?createNewAlert=false&q=&locationsearch=&optionsFacetsDD_customfield3=&optionsFacetsDD_customfield5=', 'https://careers.belden.com/search/?q=', 'https://jobs.hii-tsd.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://careers.leonardodrs.com/go/All-Jobs/8131200/', 'https://careers.thalesdsi.com/search/?q=', 'https://jobs.ametek.com/go/Abaco/8908500/?q=&sortColumn=referencedate&sortDirection=desc', 'https://careers.qorvo.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.danfoss.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.festo.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.deere.com/successfactors/search/?q=&locationsearch=', 'https://jobs.deere.com/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://jobs.teradyne.com/Universal-Robots/search/?q=&sortColumn=referencedate&sortDirection=desc', 'https://komatsu.jobs/viewalljobs/', ATS_CORPORATION_SOURCE}:
+        if company_id == 'COMP-0080' and company.casefold() == 'hii mission technologies':
+            from .hii import fetch_hii
+            return fetch_hii(careers_url, company_id, company, discovery_transport)
         from .successfactors import fetch_successfactors
         return fetch_successfactors(careers_url, company_id, company, discovery_transport)
     if careers_url in {'https://sjobs.brassring.com/TGNewUI/Search/Home/Home?partnerid=25539&siteid=5310', 'https://sjobs.brassring.com/TGNewUI/Search/Home/Home?partnerid=25539&siteid=5313'}:
@@ -1038,7 +1303,13 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         return fetch_avature(careers_url, company_id, company, discovery_transport)
     if careers_url == 'https://jobs.saic.com/search/jobs':
         from .saic import fetch_saic
-        return fetch_saic(careers_url, company_id, company, transport)
+        return fetch_saic(careers_url, company_id, company, transport, progress_factory)
+    if company_id == "COMP-0001" and company.casefold() == "caci international":
+        from .caci import fetch_caci
+        return fetch_caci(careers_url, company_id, company)
+    if company_id == "COMP-0045" and company.casefold() == "par government":
+        from .par_government import fetch_par_government
+        return fetch_par_government(careers_url, company_id, company, transport)
     # Eightfold boards are rendered applications whose tenant and public API
     # scope must be established by the browser adapter.  Keep them out of
     # generic HTML/board discovery; with_browser_fallback will route this
@@ -1053,6 +1324,9 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     if ats.casefold() == 'acquiretm' or careers_url.startswith('https://amphenol-aerospace.acquiretm.com/'):
         from .acquiretm import fetch_acquiretm
         return fetch_acquiretm(careers_url, company_id, company)
+    if company_id == 'COMP-0274' and company.casefold() == 'particle':
+        from .particle import fetch_particle
+        return fetch_particle(ats, careers_url, company_id, company, transport or HTTPTransport())
     from .adp_myjobs import fetch_adp_myjobs, supports_adp_myjobs
     if supports_adp_myjobs(ats, careers_url):
         return fetch_adp_myjobs(ats, careers_url, company_id, company, transport or HTTPTransport())
@@ -1080,7 +1354,8 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
     except ValueError:
         return Inventory("unsupported", reason="Malformed careers URL.", source_url=careers_url)
     if shared_host or ats in FAMILIES:
-        return fetch_shared(ats, careers_url, company_id, company, transport, discovery_transport)
+        return fetch_shared(ats, careers_url, company_id, company, transport, discovery_transport,
+                            progress_factory=progress_factory)
     from .ukg import is_ukg_host, fetch_ukg
     try:
         ukg_host = is_ukg_host(urlsplit(careers_url).hostname)
@@ -1132,11 +1407,16 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
             evidence = urlsplit(evidence_url)._replace(query="", fragment="").geturl()
             discovery_note = f"Discovered {name} board {root}{board} from {evidence}. "
         except FetchError as error:
-            return Inventory(error.status, reason=error.reason, source_url=careers_url)
+            failure = error.outcome_failure
+            source = (failure['evidence']['board'] if failure and failure['evidence_code'] == SUCCESSFACTORS_TILE_LISTING_CODE
+                      else careers_url)
+            return Inventory(error.status, reason=error.reason, source_url=source,
+                             outcome_failure=error.outcome_failure)
         except (OSError, ValueError, TypeError, AttributeError):
             return Inventory("failed", reason="Careers page transport or parsing failed; discovery did not complete.", source_url=careers_url)
     if name in FAMILIES:
-        return fetch_shared(ats, careers_url, company_id, company, transport, discovery_transport)
+        return fetch_shared(ats, careers_url, company_id, company, transport, discovery_transport,
+                            progress_factory=progress_factory)
     if name == "UKG":
         result = fetch_ukg(ats, root + board, company_id, company, transport)
         result.reason = discovery_note + result.reason
@@ -1173,6 +1453,11 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         result.reason = discovery_note + result.reason
         return result
     if name == "Workday":
+        if company_id == "COMP-0016" and company.casefold() == "linquest":
+            from .linquest import fetch_linquest
+            result = fetch_linquest(careers_url, company_id, company, transport)
+            result.reason = discovery_note + result.reason
+            return result
         from .workday import fetch_workday
         result = fetch_workday(board, root, company_id, company, transport)
         result.ats = name
@@ -1330,11 +1615,14 @@ def _fetch_inventory(ats: str, careers_url: str, company_id: str, company: str,
         reason = discovery_note + " ".join(dict.fromkeys(issues))
         if skipped:
             reason += f" Skipped postings: {skipped}; diagnostic details printed for the first {min(skipped, 50)}."
-        return Inventory(status, jobs, reason.strip(), source_url, ats=name)
+        verified_zero = ("greenhouse_explicit_total_zero"
+                         if name == "Greenhouse" and status == "complete" and not jobs and total == 0 else None)
+        return Inventory(status, jobs, reason.strip(), source_url, ats=name, verified_zero=verified_zero)
     except FetchError as exc:
         status = "blocked" if exc.status == "blocked" else ("partial" if jobs else exc.status)
         reason = discovery_note + exc.reason + (f" Skipped postings before failure: {skipped}." if skipped else "")
-        return Inventory(status, jobs, reason, source_url, ats=name)
+        return Inventory(status, jobs, reason, source_url, ats=name,
+                         outcome_failure=exc.outcome_failure)
     except (OSError, ValueError, TypeError, AttributeError):
         return Inventory("partial" if jobs else "failed", jobs,
                          discovery_note + "Unexpected transport or schema failure; inventory not complete.", source_url, ats=name)

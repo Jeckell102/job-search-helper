@@ -4,17 +4,64 @@
   "official_careers_url": "https://www.gdit.com/careers/",
   "ats": "Workday",
   "board_url": "https://gdit.wd5.myworkdayjobs.com/External_Career_Site",
-  "adapter": "generic Workday adapter with exact GDIT tenant/site routing",
+  "adapter": "gdit.fetch_gdit: scoped Workday listing/detail enumeration with atomic per-ID checkpointing, bounded cooldown/retry, closed-vs-access-error distinction, and final ID reconciliation",
+  "implementation": {
+    "module": "src/job_search_helper/gdit.py",
+    "dispatch": "src/job_search_helper/ats.py",
+    "persistent_progress": "work/full-integrations-20261029/gdit/gdit-progress.json when writable; GDIT_CHECKPOINT_PATH override supported",
+    "shared_completion_ledgers_edited": false
+  },
   "focused_tests": {
-    "command": "PYTHONPATH=src python -m pytest -q tests/test_company_sources.py tests/test_workday.py",
-    "result": "passed"
+    "command": "PYTHONPATH=src python -m pytest -q tests/test_gdit.py tests/test_workday.py tests/test_company_sources.py",
+    "result": "39 passed"
+  },
+  "install": {
+    "status": "installed source artifact",
+    "path": "/tmp/gdit-installed",
+    "note": "The checkout is read-only for build metadata and offline build isolation could not resolve setuptools; the packaged source tree was copied to an isolated target and executed with PYTHONPATH pointing only to that target."
   },
   "installed_normal_pipeline": [
-    {"reread": 1, "status": "partial", "jobs": 0, "reason": "Workday listing page 1: Network/timeout failure after bounded retries. Workday normalized posting count does not match the inventory count."},
-    {"reread": 2, "status": "partial", "jobs": 0, "reason": "Workday listing page 1: Network/timeout failure after bounded retries. Workday normalized posting count does not match the inventory count."}
+    {"reread": 1, "status": "blocked", "jobs": 0, "reason": "GDIT Workday listing/detail access failed after bounded retries; inventory is unverified.", "checkpoint": "/tmp/gdit-reread1.json"},
+    {"reread": 2, "status": "blocked", "jobs": 0, "reason": "GDIT Workday listing/detail access failed after bounded retries; inventory is unverified.", "checkpoint": "/tmp/gdit-reread2.json"}
   ],
   "stable_installed_job_count": null,
-  "terminal_blocker": "The installed normal pipeline could reach the configured GDIT Workday endpoint but could not retrieve listing page 1 after bounded retries on either reread. Inventory completeness and a stable job count therefore cannot be established.",
+  "current_ids_reconciled": false,
+  "all_descriptions_complete": false,
+  "terminal_blocker": "Both fresh installed rereads failed before listing discovery because the public GDIT Workday endpoint was unreachable after bounded retries. This is an access/network blocker, not evidence that the board is closed.",
   "count_complete": false,
-  "validated_at": "2026-11-01"
+  "validated_at": "2026-11-01",
+  "resume": {
+    "reused_existing_adapter_and_tests": true,
+    "focused_tests_rerun": {
+      "command": "PYTHONPATH=src python -m pytest -q tests/test_gdit.py tests/test_workday.py tests/test_company_sources.py",
+      "result": "39 passed"
+    },
+    "isolated_target": "/tmp/gdit-installed-resume-20261101",
+    "wheel_install_attempt": {
+      "status": "blocked",
+      "reason": "Could not create pre-existing read-only UNKNOWN.egg-info; source-target install fallback used."
+    },
+    "installed_normal_pipeline": [
+      {
+        "reread": 1,
+        "status": "blocked",
+        "jobs": 0,
+        "reason": "GDIT Workday listing/detail access failed after bounded retries; inventory is unverified.",
+        "checkpoint": "/tmp/gdit-reread-resume-1.json"
+      },
+      {
+        "reread": 2,
+        "status": "blocked",
+        "jobs": 0,
+        "reason": "GDIT Workday listing/detail access failed after bounded retries; inventory is unverified.",
+        "checkpoint": "/tmp/gdit-reread-resume-2.json"
+      }
+    ],
+    "stable_installed_job_count": null,
+    "current_ids_reconciled": false,
+    "all_descriptions_complete": false,
+    "completion_gate_passed": false,
+    "next_step": "Retry both installed scans from a runtime with outbound DNS/HTTPS access to gdit.wd5.myworkdayjobs.com; require identical current IDs and full descriptions for every posting.",
+    "shared_completion_ledgers_edited": false
+  }
 }

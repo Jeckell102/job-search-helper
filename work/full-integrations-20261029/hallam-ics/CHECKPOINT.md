@@ -1,11 +1,16 @@
-# Hallam-ICS checkpoint — 2026-11-01
+# Hallam-ICS resume checkpoint — 2026-11-01
 
 - Company: Hallam-ICS (`COMP-0397`)
 - Official careers page: <https://www.hallam-ics.com/careers>
-- Official ATS source: the company-specific UKG Pro Workforce Ready/SaaShr portal at `https://secure7.saashr.com/ta/6211585.careers?CareersSearch=&career_portal_id=4915719&ein_id=118982210&lang=en-US`.
-- Installed code now routes this exact company to a guarded SaaShr adapter. The adapter requires tenant-scoped posting links, complete public descriptions, and a stable second inventory read.
-- Focused tests: 2 passed.
-- Installed normal pipeline reread 1: failed before board discovery with `Careers page network/timeout failure; board discovery did not complete.`
-- Installed normal pipeline reread 2: same failure.
-- Terminal blocker: this environment could not resolve/connect to `secure7.saashr.com`; no live inventory was established.
-- **Do not count complete.** No completion ledger was modified.
+- Official ATS source: the company-specific SaaShr/UKG Ready portal at `https://secure7.saashr.com/ta/6211585.careers?CareersSearch=&career_portal_id=4915719&ein_id=118982210&lang=en-US`.
+- Implementation: installed routing to a guarded anonymous SaaShr adapter. It uses a cookie-backed in-memory session, bounded pacing/retries, same-tenant scope checks, bounded pagination, termination reconciliation, complete-description validation, and BrowserProgress persistence for missing-detail resume.
+- Reused adapter: `src/job_search_helper/saashr.py`, routed by `src/job_search_helper/ats.py` for this company ID/name; no new adapter code was required in this resume.
+- Reused focused tests: **3 passed** (`tests/test_hallam_ics.py`) against the newly isolated installed package at `/tmp/hallam-ics-installed-20261101`.
+- Isolated install: **succeeded** by building from a writable temporary source copy because the checkout `build/` directory is read-only.
+- Installed normal reread 1: **failed before discovery** after bounded retries; source repair resolved to the pinned tenant, then `SaaShr network/timeout failure after bounded retries.`
+- Installed normal reread 2: **failed before discovery** with the same bounded network failure.
+- Full inventory/descriptions: **not established**.
+- Completion status: **BLOCKED; not complete and not counted**.
+- Shared completion ledgers: **not edited**.
+- Evidence: `work/full-integrations-20261029/hallam-ics/evidence/installed-validation-20261101.json`
+- Precise next step: rerun both installed scans from a network-enabled runtime; require complete full-description inventories and identical counts/IDs across the adapter reread before completion.

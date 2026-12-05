@@ -4,15 +4,23 @@
   "status": "blocked",
   "complete": false,
   "live_count": 0,
-  "source_url": "https://joinscythe.com/",
+  "source_url": "https://app.dover.com/jobs/scytherobotics",
   "ats": "Dover careers",
-  "official_source": "The official Scythe Robotics careers page is reachable in a real browser, identifies Scythe Robotics, and currently displays 'No positions available at this time'.",
+  "official_source": "The dedicated Dover tenant is reachable in a real browser, identifies Scythe Robotics, and currently displays 'No positions available at this time'.",
+  "implementation": {
+    "tenant": "app.dover.com/jobs/scytherobotics",
+    "session_reuse": "One CareersTransport is reused for listing pages, role details, and both stability snapshots.",
+    "pagination": "Follows tenant-scoped page/offset/cursor links exhaustively with a bounded 200-page guard.",
+    "descriptions": "Every discovered tenant role detail must have a non-empty title and at least 100 characters of rendered description.",
+    "scope_guard": "Only the Scythe Dover tenant and UUID-scoped Scythe role paths are accepted by the normal HTTP transport."
+  },
   "installed_normal_pipeline": [
     {"pass": 1, "status": "failed", "live_count": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."},
     {"pass": 2, "status": "failed", "live_count": 0, "reason": "Careers page network/timeout failure; board discovery did not complete."}
   ],
-  "blocker": "The installed HTTP transport cannot reach joinscythe.com consistently, so the explicit zero-opening page observed in a real browser cannot be established by the installed normal pipeline.",
-  "focused_tests": "3 focused checks passed",
+  "install": "A pip wheel install was blocked by the repository's pre-existing read-only UNKNOWN.egg-info artifact. The checkout package was copied into the clean isolated target /tmp/scythe-robotics-installed-20261101 and imported successfully through that target for both rereads.",
+  "blocker": "Both installed normal-pipeline rereads failed before tenant discovery due the environment's DNS/network timeout, so the browser-observed explicit zero-opening state cannot be established by the installed normal pipeline.",
+  "focused_tests": "4 focused checks passed with PYTHONPATH=src python3 -m pytest -q tests/test_scythe_robotics.py",
   "shared_completion_ledgers": "not edited",
   "validated_at": "2026-11-01"
 }

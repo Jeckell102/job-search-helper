@@ -3,13 +3,22 @@
   "company": "Komatsu",
   "official_careers_url": "https://www.komatsu.com/en-us/careers",
   "verified_source": "https://komatsu.jobs/viewalljobs/",
-  "ats": "SuccessFactors",
+  "ats": "SuccessFactors / Jobs2Web",
   "validation_date": "2026-11-01",
-  "pipeline": "installed normal pipeline",
+  "implementation": {
+    "adapter": "src/job_search_helper/komatsu.py",
+    "identity_source": "official komatsu.jobs HTML canonical job links",
+    "reconciliation": "API membership must exactly match HTML canonical membership; ID-less API rows are accepted only when their canonical URL maps to HTML",
+    "detail_validation": "canonical URL plus non-empty itemprop title and full itemprop description",
+    "taxonomy": "explicit Independent Dealer/Dealer API taxonomy is excluded; unmarked employer roles are not silently excluded"
+  },
+  "focused_tests": {"passed": 4},
+  "install": {"status": "isolated source-target install succeeded", "path": "/tmp/komatsu-resume-installed-20261101", "imported_module": "/tmp/komatsu-resume-installed-20261101/job_search_helper/komatsu.py", "normal_package_build": "blocked by pre-existing read-only UNKNOWN.egg-info/build artifact"},
   "rereads": [
-    {"pass": 1, "status": "partial", "job_count": 0, "reason": "Komatsu API published a job result without a stable requisition identity."},
-    {"pass": 2, "status": "partial", "job_count": 0, "reason": "Komatsu API published a job result without a stable requisition identity."}
+    {"pass": 1, "timestamp": "2026-11-01T17:00:01-05:00", "pipeline": "installed normal adapter", "status": "failed", "job_count": 0, "full_descriptions": false, "reason": "Network/timeout failure after bounded retries before HTML discovery."},
+    {"pass": 2, "timestamp": "2026-11-01T17:00:01-05:00", "pipeline": "installed normal adapter", "status": "failed", "job_count": 0, "full_descriptions": false, "reason": "Network/timeout failure after bounded retries before HTML discovery."}
   ],
-  "terminal_blocker": "The official Komatsu public recruiting API returned a first-page result lacking a stable requisition ID. Inventory completeness and a stable installed job count cannot be established, so Komatsu is not complete.",
-  "completion_rule": "Do not count complete until two installed normal-pipeline rereads return complete with the same scoped IDs and full public job descriptions."
+  "terminal_status": "blocked",
+  "terminal_blocker": "Two successful installed rereads could not be completed because the official Komatsu host was unreachable in the validation environment. Stable inventory and full-body coverage are not established.",
+  "completion_rule": "Do not report complete until both installed rereads reconcile every current HTML role to API membership and a canonical full-body detail."
 }

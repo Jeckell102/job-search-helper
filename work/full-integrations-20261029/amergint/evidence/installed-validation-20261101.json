@@ -45,5 +45,42 @@
     "work/full-integrations-20261029/amergint/evidence/www_amergint_com_careers_.headers",
     "work/full-integrations-20261029/amergint/evidence/www_amergint_com_careers_.body",
     "work/full-integrations-20261029/amergint/evidence/caci-careers.body"
-  ]
+  ],
+  "resume_validation_20261101": {
+    "focused_tests": {
+      "command": "PYTHONPATH=src python3 -m pytest -p no:cacheprovider tests/test_amergint.py -q",
+      "result": "3 passed"
+    },
+    "isolated_target": {
+      "path": "/tmp/amergint-installed-moMz32",
+      "source_target_import": "passed",
+      "wheel_install": "blocked by pre-existing read-only UNKNOWN.egg-info artifact"
+    },
+    "official_source_recheck": {
+      "command": "curl -sSIL --max-time 30 https://amergint.com/careers/",
+      "result": "DNS failure: Could not resolve host: amergint.com"
+    },
+    "installed_rereads": [
+      {
+        "pass": 1,
+        "target": "/tmp/amergint-installed-moMz32",
+        "status": "failed",
+        "jobs": 0,
+        "descriptions": 0,
+        "reason": "Careers page network/timeout failure; board discovery did not complete."
+      },
+      {
+        "pass": 2,
+        "target": "/tmp/amergint-installed-moMz32",
+        "status": "failed",
+        "jobs": 0,
+        "descriptions": 0,
+        "reason": "Careers page network/timeout failure; board discovery did not complete."
+      }
+    ],
+    "stable_full_inventory": false,
+    "counted_complete": false,
+    "shared_completion_ledgers_edited": false,
+    "precise_next_step": "From a network-enabled runtime, recheck the official AMERGINT route and any first-party successor scope; then require two complete installed scans with identical posting membership and full descriptions before counting complete."
+  }
 }

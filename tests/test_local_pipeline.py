@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from job_search_helper.core import job_key
+from job_search_helper.company_events import source_revision
 from job_search_helper.engine import Engine, State, inventory_payload
 from job_search_helper.inbox import InventoryInbox
 from job_search_helper.local_pipeline import LocalPipeline
@@ -73,6 +74,15 @@ class LocalPipelineTests(unittest.TestCase):
         self.assertEqual(self.engine._dashboard.local_queue_count, 0)
         self.assertEqual(self.engine._dashboard.sync_plan_count, 0)
         self.assertEqual(self.state.cycle(self.cycle)['status'], 'Complete')
+
+    def test_assignment_provenance_is_durable_cycle_state_not_f6_inbox_payload(self):
+        self.defer()
+        cycle = self.state.cycle(self.cycle)
+        company_row = next(row for row in self.repo.read('Companies') if row['Company ID'] == 'C-0')
+        self.assertEqual(cycle['companies']['C-0']['outcome_source_revision'],
+                         source_revision(company_row))
+        payload, _blocked = self.inbox.get(self.cycle, 'C-0')
+        self.assertNotIn('outcome_source_revision', payload)
 
     def test_browser_pending_details_finish_with_exceptions_and_explicit_retry_skips_successes(self):
         from job_search_helper.ats import Inventory
@@ -253,8 +263,8 @@ class LocalPipelineTests(unittest.TestCase):
     def test_plan_saved_before_checkpoint_is_found_after_restart(self):
         self.defer()
         save = self.inbox.save_plan
-        def interrupt(*args):
-            save(*args)
+        def interrupt(*args, **kwargs):
+            save(*args, **kwargs)
             raise KeyboardInterrupt()
         with patch.object(self.inbox, 'save_plan', side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -507,17 +517,45 @@ class LocalPipelineTests(unittest.TestCase):
         with patch.object(LocalPipeline, 'flush', invalid):
             self.engine.resume_local(self.cycle, sync_only=True)
         self.assertEqual(self.engine._dashboard.new_job_count, 5)
-        self.assertTrue(self.inbox.get(self.cycle, 'C-0')[1])
+        self.assertIsNone(self.inbox.get(self.cycle, 'C-0'))
+        self.assertEqual(self.state.cycle(self.cycle)['companies']['C-0']['stage'], 'complete')
         row = next(r for r in self.repo.read('Job History') if r['Company'] == 'Company 0')
         self.assertEqual(row['Added to Opportunities?'], 'No')
 
     def test_sync_interval_cli_and_validation(self):
         from job_search_helper import runner
         with patch.object(runner, 'run_start', return_value=0) as run:
-            self.assertEqual(runner.main(['start', '--sync-interval', '120']), 0)
+            # Unit-test only the scraper CLI forwarding boundary. The public
+            # main(start ...) path intentionally retains its FIRST PASS
+            # preflight and is covered by its own orchestration tests.
+            self.assertEqual(runner.scrape_main(['start', '--sync-interval', '120']), 0)
             self.assertEqual(run.call_args.kwargs['sync_interval'], 120)
         with self.assertRaises(ValueError):
             self.engine.resume_local(self.cycle, sync_interval=0)
+
+    def test_local_worker_keeps_typed_failure_only_in_cycle_companion(self):
+        from job_search_helper.ats import Inventory, outcome_failure
+        failure = outcome_failure('access_denied', 'human_verification')
+        self.engine.fetcher = lambda *_: Inventory(
+            'blocked', reason='untrusted text', outcome_failure=failure)
+        self.engine.resume_local(self.cycle, fetch_workers=2, assignment_window=2, defer_sync=True)
+        item = self.state.cycle(self.cycle)['companies']['C-0']
+        self.assertEqual(item['outcome_failure'], failure)
+        payload, _blocked = self.inbox.get(self.cycle, 'C-0')
+        self.assertNotIn('outcome_failure', payload)
+        pipeline = LocalPipeline(self.engine, self.cycle)
+        pipeline.dashboard = type('Dashboard', (), {
+            'writer_message': lambda *_: None, 'locally_processed': lambda *_: None,
+            'local_queue': lambda *_: None,
+        })()
+        pipeline.stage('C-0')
+        plan, _cursor = self.inbox.plan(self.cycle, 'C-0')
+        self.assertNotIn('outcome_failure', plan['final'])
+        details = pipeline._receipt_for_plan('C-0', plan)
+        self.assertNotIn('outcome_failure', details['binding'])
+        self.assertNotIn('outcome_failure', details['records'])
+        self.assertEqual(self.state.cycle(self.cycle)['companies']['C-0'][
+            'outcome_failure'], failure)
 
 
 if __name__ == '__main__':

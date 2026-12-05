@@ -21,3 +21,18 @@ class TeamtailorTests(unittest.TestCase):
    j=dict(J);j[k]=v;self.assertEqual(fetch_teamtailor(U,'c','GMS',Fake(job=j)).status,'partial')
  def test_filtered_and_foreign_sources_rejected(self):
   for u in [U+'?department=engineering',U.replace('mildef.com','mildef.com.evil.test'),D]:self.assertEqual(fetch_teamtailor(u,'c','GMS',Fake()).status,'unsupported')
+
+ def test_linked_stream_pagination_and_final_membership(self):
+  next_url=U+'/show_more?page=2'
+  other='https://karriere.mildef.com/jobs/124-technician'
+  second=dict(J,title='Technician',identifier={'value':'124'})
+  class Paged(Fake):
+   def get(self,url,*,accept=None):
+    if url==U:
+     return HTTPResponse(200,(B.replace('1 jobs','2 jobs')+'<a data-turbo-stream="true" href="'+next_url+'">More</a>').encode())
+    if url==next_url:
+     assert accept=='text/vnd.turbo-stream.html'
+     return HTTPResponse(200,('<turbo-stream action="append" target="jobs_list_container"><template><a href="'+other+'">Technician</a></template></turbo-stream>').encode())
+    if url==other:return HTTPResponse(200,('<script type="application/ld+json">'+json.dumps(second)+'</script>').encode())
+    return super().get(url)
+  r=fetch_teamtailor(U,'c','MilDef',Paged());self.assertEqual(r.status,'complete',r.reason);self.assertEqual(len(r.jobs),2)

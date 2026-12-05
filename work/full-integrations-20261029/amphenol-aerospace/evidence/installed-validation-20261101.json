@@ -8,7 +8,12 @@
   "counted_complete": false,
   "focused_tests": {
     "command": "PYTHONPATH=src python -m pytest -q tests/test_acquiretm.py",
-    "result": "5 passed"
+    "result": "6 passed"
+  },
+  "resumed_work": {
+    "adapter_fix": "Updated AcquireTM Playwright wait_for_function call to pass the previous body via arg=previous for the current API.",
+    "isolated_target": "/tmp/amphenol-aerospace-installed-20261101-src-v2",
+    "ordinary_install": "blocked: pre-existing read-only UNKNOWN.egg-info prevented wheel creation"
   },
   "installed_rereads": [
     {
@@ -24,6 +29,22 @@
       "jobs": 0,
       "reason": "AcquireTM total changed or pagination repeated.",
       "elapsed_seconds": 9.0
+    },
+    {
+      "attempt": 3,
+      "status": "partial",
+      "jobs": 0,
+      "reason": "AcquireTM total changed or pagination repeated.",
+      "elapsed_seconds": 1.93,
+      "runtime": "/tmp/amphenol-aerospace-installed-20261101-src-v2"
+    },
+    {
+      "attempt": 4,
+      "status": "partial",
+      "jobs": 0,
+      "reason": "AcquireTM total changed or pagination repeated.",
+      "elapsed_seconds": 1.99,
+      "runtime": "/tmp/amphenol-aerospace-installed-20261101-src-v2"
     }
   ],
   "diagnostic_observation": {
@@ -31,8 +52,17 @@
     "page_1_listings": 25,
     "page_2_listings": 16,
     "distinct_ids": 41,
-    "note": "A direct diagnostic observed a coherent 41-ID cohort, but the installed normal pipeline did not reproduce a stable two-pass reconciliation. The adapter correctly refuses to mark complete."
+    "resumed_page_2_observation": {
+      "advertised_count_page_1": 41,
+      "page_1_ids": 25,
+      "page_2_ids": 25,
+      "page_1_page_2_overlap": 25,
+      "page_2_control_still_present": true,
+      "note": "The page-2 postback completed but returned the page-1 cohort; the strict duplicate-ID guard correctly rejected it."
+    },
+    "note": "The prior direct diagnostic observed a coherent 41-ID cohort, but the resumed installed normal pipeline reproduced a 25-ID page-1/page-2 duplicate. The adapter correctly refuses to mark complete."
   },
-  "blocker": "AcquireTM ASP.NET pagination is transient under live access; strict normal-pipeline rereads fail the total/pagination reconciliation guard, so a stable installed inventory cannot be proven.",
+  "blocker": "AcquireTM page-2 postback currently returns the same 25 IDs as page 1 while advertising 41 total positions; strict normal-pipeline rereads fail the duplicate/pagination reconciliation guard, so a stable installed inventory cannot be proven.",
+  "precise_next_step": "Determine in a network-enabled browser session whether the official page-2 postback requires additional server state or is server-side duplicate behavior; reproduce a verified 25+16 split, then run two installed rereads requiring identical 41-ID inventories and full JSON-LD descriptions.",
   "completion_rule": "Do not count complete until two installed normal-pipeline rereads return complete with the same current scoped IDs and full JSON-LD job bodies."
 }

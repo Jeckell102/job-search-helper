@@ -12,23 +12,34 @@
     "source": "careers.digi.com",
     "note": "The public board showed 'Showing 19 of 19 opportunities' and Powered by UKG."
   },
+  "implementation": {
+    "adapter": "src/job_search_helper/ukg.py",
+    "routing": "UKG / UltiPro tenant DIG1008DIGI, board bf7d79dc-5bb9-447e-be77-bc5713185792",
+    "focused_tests": "25 passed: PYTHONPATH=src python -m pytest -q tests/test_digi_international.py tests/test_ukg.py",
+    "installed_target": "/tmp/digi-installed-rerun",
+    "installed_target_import": "passed via source-target isolated import after normal pip install was blocked by missing bdist_wheel"
+  },
   "installed_normal_pipeline": {
     "pass_1": {
       "status": "failed",
       "jobs": 0,
-      "reason": "Network/timeout failure after bounded retries reaching the UKG board."
+      "reason": "UKG board: Network/timeout failure after bounded retries.",
+      "runtime": "isolated source-target import at /tmp/digi-installed-rerun",
+      "source_url": "https://recruiting2.ultipro.com/DIG1008DIGI/JobBoard/bf7d79dc-5bb9-447e-be77-bc5713185792"
     },
     "pass_2": {
       "status": "failed",
       "jobs": 0,
-      "reason": "Network/timeout failure after bounded retries reaching the UKG board."
+      "reason": "UKG board: Network/timeout failure after bounded retries.",
+      "runtime": "independent isolated source-target import at /tmp/digi-installed-rerun",
+      "source_url": "https://recruiting2.ultipro.com/DIG1008DIGI/JobBoard/bf7d79dc-5bb9-447e-be77-bc5713185792"
     }
   },
   "focused_tests": {
     "command": "PYTHONPATH=src python -m pytest -q tests/test_digi_international.py tests/test_ukg.py",
-    "result": "23 passed"
+    "result": "25 passed"
   },
   "completion": "blocked",
   "counted_complete": false,
-  "blocker": "The installed terminal environment could not resolve/reach recruiting2.ultipro.com, so stable installed rereads could not be established."
+  "blocker": "The installed terminal environment could not resolve/reach recruiting2.ultipro.com, so stable installed rereads could not be established; normal pip installation is additionally blocked by the pre-existing missing bdist_wheel support."
 }
