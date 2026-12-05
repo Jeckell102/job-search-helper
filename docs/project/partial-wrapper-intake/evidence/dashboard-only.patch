@@ -1,0 +1,322 @@
+--- a/monitoring_dashboard/contract.py
++++ b/monitoring_dashboard/contract.py
+@@ -4,6 +4,7 @@
+ The fixture generator supplies only allowlisted aggregate observations.
+ """
+ from datetime import date, datetime, timedelta, timezone
++import json
+ import math
+ import re
+ 
+@@ -33,6 +34,65 @@
+     "REVIEW_COMPLETE_LIVE_NOT_VALIDATED", "LIVE_VALIDATED",
+     "FAILED", "COMPLETE", "UNKNOWN", "IDLE",
+ }
++PARTIAL_HOLDS = {
++    "missing_source": "Missing saved employer source",
++    "missing_checkpoint": "Missing saved scan evidence",
++    "access": "Public access restricted",
++    "transport": "Connection or service failure",
++    "source_changed": "Employer or source changed",
++    "manual_hold": "Manual review required",
++    "claimed": "Work already claimed",
++    "unavailable": "Current employer record unavailable",
++    "unconfirmed_request": "Prior request could not be verified",
++    "later_cycle": "A later scan needs checking",
++}
++PARTIAL_QUESTIONS = {
++    "inspect_details": "Why did job detail collection stop?",
++    "inspect_listing": "Where did listing discovery stop?",
++    "inspect_coverage": "Which part of the inventory is missing?",
++}
++PARTIAL_REQUEST_REASONS = {
++    "existing_request": "Previously recorded request",
++    "verified_defect": "Verified defect",
++}
++_PARTIAL_REASONS = PARTIAL_HOLDS.keys() | PARTIAL_QUESTIONS.keys() | PARTIAL_REQUEST_REASONS.keys()
++PARTIAL_SCAN_BYTES = 32 * 1024
++
++
++def checked_partial_scans(scans, counts):
++    """Return every distinct employer/scan or mark the detail unavailable."""
++    if not isinstance(scans, dict) or len(scans) > 64:
++        return None
++    reason_totals = {}
++    total = 0
++    for cycle, groups in scans.items():
++        if (not isinstance(cycle, str) or not re.fullmatch(r"CYC-[0-9A-F]{12}", cycle)
++                or not isinstance(groups, dict) or not groups or groups.keys() - _PARTIAL_REASONS):
++            return None
++        seen = set()
++        for code, companies in groups.items():
++            if not isinstance(companies, list) or not 0 < len(companies) <= 2000:
++                return None
++            for company in companies:
++                if (not isinstance(company, str) or not re.fullmatch(r"COMP-[0-9]{4,12}", company)
++                        or company in seen):
++                    return None
++                seen.add(company)
++            reason_totals[code] = reason_totals.get(code, 0) + len(companies)
++        total += len(seen)
++        if total > 8000:
++            return None
++    for codes, minima in ((PARTIAL_HOLDS, counts["reasons"]), (PARTIAL_QUESTIONS, counts["questions"])):
++        for code in codes:
++            listed, cases = reason_totals.get(code, 0), minima.get(code, 0)
++            if listed < cases or bool(listed) != bool(cases):
++                return None
++    requests = sum(reason_totals.get(code, 0) for code in PARTIAL_REQUEST_REASONS)
++    if (requests < counts["request_cases"] or bool(requests) != bool(counts["request_cases"])
++            or total != counts["occurrences"]
++            or len(json.dumps(scans, separators=(",", ":"))) > PARTIAL_SCAN_BYTES):
++        return None
++    return scans
+ PHASES = {"engineering", "validation", "qualification", "review", "idle",
+           "offline", "live", "unknown", "baseline", "inspect", "implement", "verify"}
+ EVENT_TYPES = {"cycle_completed", "cycle_started", "scrape_error", "partial_scan",
+@@ -247,6 +307,32 @@
+     for key in ("task_queued", "task_active", "task_blocked", "task_other_holds",
+                 "task_awaiting_validation"):
+         result[key] = _integer(data[key])
++    if data.get("partials") is not None:
++        result["partials"] = _partial_cases(data["partials"])
++    elif data.get("partial_preview") is not None:
++        result["partial_preview"] = _partial_cases(data["partial_preview"])
++    return result
++
++
++def _partial_cases(data):
++    keys = ("cases", "occurrences", "with_evidence", "request_cases",
++            "investigations", "holds", "requests", "current_requests", "shared_requests")
++    result = {key: _integer(data[key]) for key in keys}
++    for key, total, labels in (("reasons", "holds", PARTIAL_HOLDS),
++                               ("questions", "investigations", PARTIAL_QUESTIONS)):
++        counts = data[key]
++        if not isinstance(counts, dict) or not counts.keys() <= labels.keys():
++            raise ValueError("Unknown partial intake label")
++        result[key] = {code: _integer(number) for code, number in counts.items()}
++        if sum(result[key].values()) != result[total]:
++            raise ValueError("Inconsistent partial intake classifications")
++    if (result["cases"] != sum(result[k] for k in ("request_cases", "investigations", "holds"))
++            or result["shared_requests"] > result["requests"]
++            or result["current_requests"] > min(result["request_cases"], result["requests"])
++            or result["requests"] > result["cases"]
++            or result["with_evidence"] > result["occurrences"]):
++        raise ValueError("Inconsistent partial intake totals")
++    result["scans"] = checked_partial_scans(data.get("scans"), result)
+     return result
+ 
+ 
+--- a/monitoring_dashboard/render.py
++++ b/monitoring_dashboard/render.py
+@@ -2,6 +2,7 @@
+ 
+ from html import escape
+ from typing import Any
++from .contract import PARTIAL_HOLDS, PARTIAL_QUESTIONS, PARTIAL_REQUEST_REASONS
+ 
+ 
+ _STYLE = """
+@@ -436,6 +437,56 @@
+     )
+ 
+ 
++def _partial_scans(scans: dict | None) -> str:
++    if scans is None:
++        return '<p>Per-scan company details are unavailable.</p>'
++    if not scans:
++        return ''
++    rows = []
++    for cycle, groups in scans.items():
++        count = sum(len(ids) for ids in groups.values())
++        rows.append(f'<details><summary>{_text(cycle)} · {count} partial'
++                    f'{"s" if count != 1 else ""}</summary>')
++        for status, labels in (('Engineering request', PARTIAL_REQUEST_REASONS),
++                               ('Investigation', PARTIAL_QUESTIONS), ('Hold', PARTIAL_HOLDS)):
++            for code, label in labels.items():
++                ids = groups.get(code)
++                if ids:
++                    rows.append(f'<p><strong>{status} · {escape(label)}</strong><br>'
++                                + escape(', '.join(sorted(ids))) + '</p>')
++        rows.append('</details>')
++    return ('<details><summary>Current case disposition by scan</summary>'
++            + ''.join(rows) + '</details>')
++
++
++def _partial_intake(data: dict | None, *, preview: bool = False) -> str:
++    heading = '<h3>Partial scan cases</h3>'
++    if preview:
++        heading += ('<p class="note"><strong>Saved scan preview — intake not yet installed.</strong> '
++                    'These classifications are from the December 5 full scan and TGW replay. '
++                    'They are historical, not a live investigation or engineering queue.</p>')
++    if data is None:
++        return heading + '<p>Partial case counts are unavailable.</p>'
++    fields = (
++        ('Cases', 'cases'), ('Scan occurrences', 'occurrences'),
++        ('Occurrences with evidence', 'with_evidence'), ('Cases routed to engineering', 'request_cases'),
++        ('Investigations', 'investigations'), ('Cases on hold', 'holds'),
++        ('Distinct linked requests', 'requests'), ('Requests in saved replay' if preview else 'Current engineering requests', 'current_requests'),
++        ('Requests shared by employers', 'shared_requests'),
++    )
++    sections = [heading, _metric_grid(data, fields)]
++    for key, title, labels in (('questions', 'Open investigation questions', PARTIAL_QUESTIONS),
++                               ('reasons', 'Reasons for holds', PARTIAL_HOLDS)):
++        items = ''.join(_detail(label, _text(data[key][code])) for code, label in labels.items()
++                        if data[key].get(code))
++        if items:
++            sections.append(f'<h4>{title}</h4><dl class="detail">{items}</dl>')
++    sections.append('<p class="note">Each partial counts once per employer and scan. Repeat scans can '
++                    'add an occurrence to an existing case. Linked requests include retained request history.</p>')
++    sections.append(_partial_scans(data.get('scans')))
++    return ''.join(sections)
++
++
+ def _wrapper(data: dict, *, fixture: bool = True, repair: dict | None = None) -> str:
+     repair = repair or {}
+     ordinary = (
+@@ -469,6 +520,9 @@
+         + '<p class="note">Current source-matched requests; excludes historical task attempts. '
+           'Eligibility precedes final native admission. Observation: '
+         + _text(repair.get('status', 'unavailable')) + ' · ' + _time(repair.get('sampled_at')) + '</p>'
++        + _partial_intake(repair.get('data', {}).get('partials') or repair.get('data', {}).get('partial_preview'),
++                          preview=bool(repair.get('data', {}).get('partial_preview') is not None and
++                                       repair.get('data', {}).get('partials') is None))
+         + '<h3>Wrapper / Jetson task queue</h3>'
+         + _metric_grid(task_data, fields)
+         + '<p class="note">Retained task attempts, including historical holds. Queued is the task queue, '
+--- a/monitoring_dashboard/repair_queue_probe.py
++++ b/monitoring_dashboard/repair_queue_probe.py
+@@ -2,7 +2,8 @@
+ 
+ The host launcher invokes this fixed-purpose process with a hard deadline.
+ No producer command or coordinator store is constructed, and all three
+-database connections are explicitly read-only. Only counts leave the process.
++database connections are explicitly read-only. Output is limited to counts
++and scan/company IDs grouped by an allowlisted partial disposition.
+ """
+ from contextlib import closing
+ from datetime import datetime, timezone
+@@ -13,10 +14,13 @@
+ import sys
+ import time
+ from collections import Counter
++from monitoring_dashboard.contract import PARTIAL_HOLDS, PARTIAL_QUESTIONS, checked_partial_scans
+ from monitoring_dashboard.optional_sources import PAUSED_STATES, TASK_STATES
+ 
+ MAX_COMPANIES = 2000
+ MAX_TASKS = 2000
++MAX_CASES = 2000
++MAX_OCCURRENCES = 8000
+ KEYS = ('total', 'waiting', 'selected', 'blocked', 'other_holds', 'awaiting_validation', 'validated')
+ 
+ 
+@@ -51,6 +55,74 @@
+         'task_other_holds': sum(counts[key] for key in PAUSED_STATES if key != 'PAUSED_BLOCKED'),
+         'task_awaiting_validation': counts['AWAITING_LIVE_VALIDATION'],
+     }
++
++
++def partial_counts(cases):
++    """Count local evidence links and project a bounded employer list per scan."""
++    states = Counter()
++    reasons = Counter()
++    questions = Counter()
++    employers_by_request = {}
++    current_requests = set()
++    occurrences = set()
++    with_evidence = set()
++    scans = {}
++    seen = set()
++    for case in cases:
++        case_id = case['case_id']
++        if case_id in seen:
++            raise ValueError('Duplicate partial case')
++        seen.add(case_id)
++        status = case['status']
++        code = case['reason_code']
++        if status == 'hold' and code in PARTIAL_HOLDS:
++            reasons[code] += 1
++        elif status == 'investigation' and code in PARTIAL_QUESTIONS:
++            questions[code] += 1
++        elif status != 'request' or not case.get('request_id'):
++            raise ValueError('Unknown partial case disposition')
++        states[status] += 1
++        if case.get('request_id'):
++            employers_by_request.setdefault(case['request_id'], set()).add(case['company_id'])
++            if status == 'request':
++                current_requests.add(case['request_id'])
++        for observation in case['occurrences']:
++            key = (observation['cycle_id'], case['company_id'])
++            occurrences.add(key)
++            scans.setdefault(key[0], {}).setdefault(code, []).append(key[1])
++            if observation.get('checkpoint_ref') or observation.get('evidence_id'):
++                with_evidence.add(key)
++    result = {
++        'cases': len(seen), 'occurrences': len(occurrences), 'with_evidence': len(with_evidence),
++        'request_cases': states['request'], 'investigations': states['investigation'],
++        'holds': states['hold'], 'requests': len(employers_by_request),
++        'current_requests': len(current_requests),
++        'shared_requests': sum(len(companies) > 1 for companies in employers_by_request.values()),
++        'reasons': dict(reasons), 'questions': dict(questions),
++    }
++    result['scans'] = checked_partial_scans(scans, result)
++    return result
++
++
++def read_partial_counts(db, company_db):
++    """A missing ledger on an older installation has unknown coverage."""
++    pending_table = db.execute(
++        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_partial_intake'").fetchone()
++    if pending_table and db.execute("SELECT 1 FROM pending_partial_intake LIMIT 1").fetchone():
++        return None
++    for table, cap in (('partial_wrapper_cases', MAX_CASES),
++                       ('partial_wrapper_occurrences', MAX_OCCURRENCES)):
++        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
++                          (table,)).fetchone():
++            return None
++        count, = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT ?)",
++                            (cap + 1,)).fetchone()
++        if count > cap:
++            return None
++    from job_search_helper.ordinary_wrapper_queue import current_company_controls, read_partial_cases
++
++    companies = current_company_controls(company_db)
++    return partial_counts(read_partial_cases(db, companies=companies))
+ 
+ 
+ def observe(project):
+@@ -89,6 +161,23 @@
+         result = classify(db, rows, registered=registered, unused=unused, resumable=resumable,
+                           prior=prior_engineering_attempt, pilot=pilot)
+         result.update(task_counts(db))
++        try:
++            result['partials'] = read_partial_counts(state.connection, repo.db)
++        except (ImportError, sqlite3.Error, KeyError, TypeError, ValueError):
++            result['partials'] = None
++        # This static replay is separate from current request and task counts.
++        # Never use it to mask a pending or failed installed intake.
++        if not state.connection.execute(
++            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='partial_wrapper_cases'"
++        ).fetchone():
++            try:
++                with (project / 'monitoring_dashboard/partial_intake_preview.json').open('rb') as stream:
++                    raw = stream.read(40 * 1024 + 1)
++                if len(raw) <= 40 * 1024:
++                    from monitoring_dashboard.contract import _partial_cases
++                    result['partial_preview'] = _partial_cases(json.loads(raw))
++            except (OSError, TypeError, ValueError, KeyError):
++                pass
+         return result
+ 
+ 
+--- a/monitoring_dashboard/deploy/launcher.py
++++ b/monitoring_dashboard/deploy/launcher.py
+@@ -243,7 +243,7 @@
+                                   cwd=project, env=env, capture_output=True,
+                                   timeout=2, check=False)
+         return (json.loads(observed.stdout)
+-                if observed.returncode == 0 and len(observed.stdout) <= 1024 else None)
++                if observed.returncode == 0 and len(observed.stdout) <= 40 * 1024 else None)
+     except (OSError, subprocess.SubprocessError, ValueError):
+         return None
+ 

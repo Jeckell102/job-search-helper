@@ -1,0 +1,1582 @@
+--- a/dev/wrapper-coder/tools/sheet_wrapper_rows.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_rows.py
+@@ -166,7 +166,12 @@
+     if not requests:
+         return []
+     admitted = {}
++    request_ids = set()
+     for request in requests:
++        if engineering and set(request) == {'request_id'}:
++            if isinstance(request['request_id'], str):
++                request_ids.add(request['request_id'])
++            continue
+         key = request['company_id'], request['cycle_id']
+         if admitted.setdefault(key, request) != request:
+             raise ValueError('Conflicting wrapper request identities for the same company and cycle.')
+@@ -174,7 +179,14 @@
+     if cli.storage_backend() != 'sqlite':
+         return []
+     with closing(cli.get_repository(write=False)) as local, closing(State(cli.state_path(), readonly=True)) as state:
+-        return list(_local_candidates(local, state, already_handled=already_handled, requests=admitted, engineering=engineering).values())
++        rows = list(_local_candidates(local, state, already_handled=already_handled, requests=admitted,
++                                      engineering=engineering).values()) if admitted else []
++        if request_ids:
++            from job_search_helper.ordinary_wrapper_queue import current_company_controls, linked_engineering_requests
++
++            linked = linked_engineering_requests(state.connection, request_ids, companies=current_company_controls(local.db))
++            rows.extend(row for row in linked if not (already_handled and already_handled(row)))
++        return rows
+ 
+ 
+ def read_wrapper_requests(*, already_handled=None):
+--- a/docs/dashboard/DATA_SOURCE_MATRIX.md
++++ b/docs/dashboard/DATA_SOURCE_MATRIX.md
+@@ -47,3 +47,9 @@
+ 
+ ### Wrapper card queue split (December 5, 2026)
+ The separate ordinary repair request source is a fixed-purpose, local-only host probe, running for at most two seconds on the dashboard collector cadence. It uses the existing ordinary request reader and registry admission predicates with read-only SQLite connections, validates producer-stamped indexed identities against current Company rows, and exports only disjoint aggregate dispositions. The same read-only wrapper snapshot provides retained-task queued, active, blocked, other paused and awaiting-validation counts. There is no producer callback, model request, queue mutation, credential loading, additional permission, or public listener. No raw data is passed to the confined generator; each source has its own freshness timestamp. Counts of current requests and retained task attempts overlap and must not be added. Eligibility is before final native admission (separately approved special successor authority is not loaded); lack of a valid source is unavailable, not zero.
++
++### Partial scan cases on the Wrapper card
++
++The candidate probe reads the partial case ledger through the scraper's local request reader in its existing read-only observation. Each retained case has one displayed disposition. The card counts distinct engineering requests by request identity and shared requests by links to multiple employers. A request can retain its historical link after an employer enters a hold. Scan occurrences count each employer once per scan, including a repeat scan on the same open case. The evidence count measures occurrences with a saved checkpoint or other evidence reference.
++
++A collapsed list groups each scan’s company IDs by their current case disposition and a fixed reason. A repeat observation appears under each affected scan. The reader validates the cycle and company ID formats, the reason codes, uniqueness within each scan, and the total number of listed occurrences. Employer names, URLs, request IDs, evidence references and raw payloads remain in the local reader. At most 64 scans and 32 KiB of validated list data can enter the 40 KiB optional repair probe response. When the list exceeds those bounds, the card marks company details unavailable and retains the separate counts. The same read deadline and 256 KiB publication limit apply. The partial section is unavailable for an older store, missing evidence schema, a read failure, or over 2,000 cases or 8,000 occurrences. The remaining engineering queue and Jetson task counts retain their existing scope.
+--- a/monitoring_dashboard/contract.py
++++ b/monitoring_dashboard/contract.py
+@@ -4,6 +4,7 @@
+ The fixture generator supplies only allowlisted aggregate observations.
+ """
+ from datetime import date, datetime, timedelta, timezone
++import json
+ import math
+ import re
+ 
+@@ -33,6 +34,65 @@
+     "REVIEW_COMPLETE_LIVE_NOT_VALIDATED", "LIVE_VALIDATED",
+     "FAILED", "COMPLETE", "UNKNOWN", "IDLE",
+ }
++PARTIAL_HOLDS = {
++    "missing_source": "Missing saved employer source",
++    "missing_checkpoint": "Missing saved scan evidence",
++    "access": "Public access restricted",
++    "transport": "Connection or service failure",
++    "source_changed": "Employer or source changed",
++    "manual_hold": "Manual review required",
++    "claimed": "Work already claimed",
++    "unavailable": "Current employer record unavailable",
++    "unconfirmed_request": "Prior request could not be verified",
++    "later_cycle": "A later scan needs checking",
++}
++PARTIAL_QUESTIONS = {
++    "inspect_details": "Why did job detail collection stop?",
++    "inspect_listing": "Where did listing discovery stop?",
++    "inspect_coverage": "Which part of the inventory is missing?",
++}
++PARTIAL_REQUEST_REASONS = {
++    "existing_request": "Previously recorded request",
++    "verified_defect": "Verified defect",
++}
++_PARTIAL_REASONS = PARTIAL_HOLDS.keys() | PARTIAL_QUESTIONS.keys() | PARTIAL_REQUEST_REASONS.keys()
++PARTIAL_SCAN_BYTES = 32 * 1024
++
++
++def checked_partial_scans(scans, counts):
++    """Return every distinct employer/scan or mark the detail unavailable."""
++    if not isinstance(scans, dict) or len(scans) > 64:
++        return None
++    reason_totals = {}
++    total = 0
++    for cycle, groups in scans.items():
++        if (not isinstance(cycle, str) or not re.fullmatch(r"CYC-[0-9A-F]{12}", cycle)
++                or not isinstance(groups, dict) or not groups or groups.keys() - _PARTIAL_REASONS):
++            return None
++        seen = set()
++        for code, companies in groups.items():
++            if not isinstance(companies, list) or not 0 < len(companies) <= 2000:
++                return None
++            for company in companies:
++                if (not isinstance(company, str) or not re.fullmatch(r"COMP-[0-9]{4,12}", company)
++                        or company in seen):
++                    return None
++                seen.add(company)
++            reason_totals[code] = reason_totals.get(code, 0) + len(companies)
++        total += len(seen)
++        if total > 8000:
++            return None
++    for codes, minima in ((PARTIAL_HOLDS, counts["reasons"]), (PARTIAL_QUESTIONS, counts["questions"])):
++        for code in codes:
++            listed, cases = reason_totals.get(code, 0), minima.get(code, 0)
++            if listed < cases or bool(listed) != bool(cases):
++                return None
++    requests = sum(reason_totals.get(code, 0) for code in PARTIAL_REQUEST_REASONS)
++    if (requests < counts["request_cases"] or bool(requests) != bool(counts["request_cases"])
++            or total != counts["occurrences"]
++            or len(json.dumps(scans, separators=(",", ":"))) > PARTIAL_SCAN_BYTES):
++        return None
++    return scans
+ PHASES = {"engineering", "validation", "qualification", "review", "idle",
+           "offline", "live", "unknown", "baseline", "inspect", "implement", "verify"}
+ EVENT_TYPES = {"cycle_completed", "cycle_started", "scrape_error", "partial_scan",
+@@ -247,6 +307,30 @@
+     for key in ("task_queued", "task_active", "task_blocked", "task_other_holds",
+                 "task_awaiting_validation"):
+         result[key] = _integer(data[key])
++    if data.get("partials") is not None:
++        result["partials"] = _partial_cases(data["partials"])
++    return result
++
++
++def _partial_cases(data):
++    keys = ("cases", "occurrences", "with_evidence", "request_cases",
++            "investigations", "holds", "requests", "current_requests", "shared_requests")
++    result = {key: _integer(data[key]) for key in keys}
++    for key, total, labels in (("reasons", "holds", PARTIAL_HOLDS),
++                               ("questions", "investigations", PARTIAL_QUESTIONS)):
++        counts = data[key]
++        if not isinstance(counts, dict) or not counts.keys() <= labels.keys():
++            raise ValueError("Unknown partial intake label")
++        result[key] = {code: _integer(number) for code, number in counts.items()}
++        if sum(result[key].values()) != result[total]:
++            raise ValueError("Inconsistent partial intake classifications")
++    if (result["cases"] != sum(result[k] for k in ("request_cases", "investigations", "holds"))
++            or result["shared_requests"] > result["requests"]
++            or result["current_requests"] > min(result["request_cases"], result["requests"])
++            or result["requests"] > result["cases"]
++            or result["with_evidence"] > result["occurrences"]):
++        raise ValueError("Inconsistent partial intake totals")
++    result["scans"] = checked_partial_scans(data.get("scans"), result)
+     return result
+ 
+ 
+--- a/monitoring_dashboard/deploy/launcher.py
++++ b/monitoring_dashboard/deploy/launcher.py
+@@ -226,7 +226,7 @@
+ 
+ 
+ def probe_repair_queue(project):
+-    """Read only aggregate queue counts from a fixed-purpose subprocess."""
++    """Read bounded queue counts and validated identifiers for partial scans."""
+     try:
+         env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+@@ -237,7 +237,7 @@
+                                   cwd=project, env=env, capture_output=True,
+                                   timeout=2, check=False)
+         return (json.loads(observed.stdout)
+-                if observed.returncode == 0 and len(observed.stdout) <= 1024 else None)
++                if observed.returncode == 0 and len(observed.stdout) <= 40 * 1024 else None)
+     except (OSError, subprocess.SubprocessError, ValueError):
+         return None
+ 
+--- a/monitoring_dashboard/render.py
++++ b/monitoring_dashboard/render.py
+@@ -2,6 +2,7 @@
+ 
+ from html import escape
+ from typing import Any
++from .contract import PARTIAL_HOLDS, PARTIAL_QUESTIONS, PARTIAL_REQUEST_REASONS
+ 
+ 
+ _STYLE = """
+@@ -436,6 +437,52 @@
+     )
+ 
+ 
++def _partial_scans(scans: dict | None) -> str:
++    if scans is None:
++        return '<p>Per-scan company details are unavailable.</p>'
++    if not scans:
++        return ''
++    rows = []
++    for cycle, groups in scans.items():
++        count = sum(len(ids) for ids in groups.values())
++        rows.append(f'<details><summary>{_text(cycle)} · {count} partial'
++                    f'{"s" if count != 1 else ""}</summary>')
++        for status, labels in (('Engineering request', PARTIAL_REQUEST_REASONS),
++                               ('Investigation', PARTIAL_QUESTIONS), ('Hold', PARTIAL_HOLDS)):
++            for code, label in labels.items():
++                ids = groups.get(code)
++                if ids:
++                    rows.append(f'<p><strong>{status} · {escape(label)}</strong><br>'
++                                + escape(', '.join(sorted(ids))) + '</p>')
++        rows.append('</details>')
++    return ('<details><summary>Current case disposition by scan</summary>'
++            + ''.join(rows) + '</details>')
++
++
++def _partial_intake(data: dict | None) -> str:
++    heading = '<h3>Partial scan cases</h3>'
++    if data is None:
++        return heading + '<p>Partial case counts are unavailable.</p>'
++    fields = (
++        ('Cases', 'cases'), ('Scan occurrences', 'occurrences'),
++        ('Occurrences with evidence', 'with_evidence'), ('Cases routed to engineering', 'request_cases'),
++        ('Investigations', 'investigations'), ('Cases on hold', 'holds'),
++        ('Distinct linked requests', 'requests'), ('Current engineering requests', 'current_requests'),
++        ('Requests shared by employers', 'shared_requests'),
++    )
++    sections = [heading, _metric_grid(data, fields)]
++    for key, title, labels in (('questions', 'Open investigation questions', PARTIAL_QUESTIONS),
++                               ('reasons', 'Reasons for holds', PARTIAL_HOLDS)):
++        items = ''.join(_detail(label, _text(data[key][code])) for code, label in labels.items()
++                        if data[key].get(code))
++        if items:
++            sections.append(f'<h4>{title}</h4><dl class="detail">{items}</dl>')
++    sections.append('<p class="note">Each partial counts once per employer and scan. Repeat scans can '
++                    'add an occurrence to an existing case. Linked requests include retained request history.</p>')
++    sections.append(_partial_scans(data.get('scans')))
++    return ''.join(sections)
++
++
+ def _wrapper(data: dict, *, fixture: bool = True, repair: dict | None = None) -> str:
+     repair = repair or {}
+     ordinary = (
+@@ -469,6 +516,7 @@
+         + '<p class="note">Current source-matched requests; excludes historical task attempts. '
+           'Eligibility precedes final native admission. Observation: '
+         + _text(repair.get('status', 'unavailable')) + ' · ' + _time(repair.get('sampled_at')) + '</p>'
++        + _partial_intake(repair.get('data', {}).get('partials'))
+         + '<h3>Wrapper / Jetson task queue</h3>'
+         + _metric_grid(task_data, fields)
+         + '<p class="note">Retained task attempts, including historical holds. Queued is the task queue, '
+--- a/monitoring_dashboard/repair_queue_probe.py
++++ b/monitoring_dashboard/repair_queue_probe.py
+@@ -2,7 +2,8 @@
+ 
+ The host launcher invokes this fixed-purpose process with a hard deadline.
+ No producer command or coordinator store is constructed, and all three
+-database connections are explicitly read-only. Only counts leave the process.
++database connections are explicitly read-only. Output is limited to counts
++and scan/company IDs grouped by an allowlisted partial disposition.
+ """
+ from contextlib import closing
+ from datetime import datetime, timezone
+@@ -13,10 +14,13 @@
+ import sys
+ import time
+ from collections import Counter
++from monitoring_dashboard.contract import PARTIAL_HOLDS, PARTIAL_QUESTIONS, checked_partial_scans
+ from monitoring_dashboard.optional_sources import PAUSED_STATES, TASK_STATES
+ 
+ MAX_COMPANIES = 2000
+ MAX_TASKS = 2000
++MAX_CASES = 2000
++MAX_OCCURRENCES = 8000
+ KEYS = ('total', 'waiting', 'selected', 'blocked', 'other_holds', 'awaiting_validation', 'validated')
+ 
+ 
+@@ -51,6 +55,73 @@
+         'task_other_holds': sum(counts[key] for key in PAUSED_STATES if key != 'PAUSED_BLOCKED'),
+         'task_awaiting_validation': counts['AWAITING_LIVE_VALIDATION'],
+     }
++
++
++def partial_counts(cases):
++    """Count local evidence links and project a bounded employer list per scan."""
++    states = Counter()
++    reasons = Counter()
++    questions = Counter()
++    employers_by_request = {}
++    current_requests = set()
++    occurrences = set()
++    with_evidence = set()
++    scans = {}
++    seen = set()
++    for case in cases:
++        case_id = case['case_id']
++        if case_id in seen:
++            raise ValueError('Duplicate partial case')
++        seen.add(case_id)
++        status = case['status']
++        code = case['reason_code']
++        if status == 'hold' and code in PARTIAL_HOLDS:
++            reasons[code] += 1
++        elif status == 'investigation' and code in PARTIAL_QUESTIONS:
++            questions[code] += 1
++        elif status != 'request' or not case.get('request_id'):
++            raise ValueError('Unknown partial case disposition')
++        states[status] += 1
++        if case.get('request_id'):
++            employers_by_request.setdefault(case['request_id'], set()).add(case['company_id'])
++            if status == 'request':
++                current_requests.add(case['request_id'])
++        for observation in case['occurrences']:
++            key = (observation['cycle_id'], case['company_id'])
++            occurrences.add(key)
++            scans.setdefault(key[0], {}).setdefault(code, []).append(key[1])
++            if observation.get('checkpoint_ref') or observation.get('evidence_id'):
++                with_evidence.add(key)
++    result = {
++        'cases': len(seen), 'occurrences': len(occurrences), 'with_evidence': len(with_evidence),
++        'request_cases': states['request'], 'investigations': states['investigation'],
++        'holds': states['hold'], 'requests': len(employers_by_request),
++        'current_requests': len(current_requests),
++        'shared_requests': sum(len(companies) > 1 for companies in employers_by_request.values()),
++        'reasons': dict(reasons), 'questions': dict(questions),
++    }
++    result['scans'] = checked_partial_scans(scans, result)
++    return result
++
++
++def read_partial_counts(db, company_db):
++    """A missing ledger on an older installation has unknown coverage."""
++    from job_search_helper.ordinary_wrapper_queue import current_company_controls, read_partial_cases
++    pending_table = db.execute(
++        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_partial_intake'").fetchone()
++    if pending_table and db.execute("SELECT 1 FROM pending_partial_intake LIMIT 1").fetchone():
++        return None
++    for table, cap in (('partial_wrapper_cases', MAX_CASES),
++                       ('partial_wrapper_occurrences', MAX_OCCURRENCES)):
++        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
++                          (table,)).fetchone():
++            return None
++        count, = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT ?)",
++                            (cap + 1,)).fetchone()
++        if count > cap:
++            return None
++    companies = current_company_controls(company_db)
++    return partial_counts(read_partial_cases(db, companies=companies))
+ 
+ 
+ def observe(project):
+@@ -89,6 +160,10 @@
+         result = classify(db, rows, registered=registered, unused=unused, resumable=resumable,
+                           prior=prior_engineering_attempt, pilot=pilot)
+         result.update(task_counts(db))
++        try:
++            result['partials'] = read_partial_counts(state.connection, repo.db)
++        except (ImportError, sqlite3.Error, KeyError, TypeError, ValueError):
++            result['partials'] = None
+         return result
+ 
+ 
+--- a/src/job_search_helper/ats.py
++++ b/src/job_search_helper/ats.py
+@@ -95,6 +95,7 @@
+     # F6 inventory payload, frozen plan, or publication receipt.
+     outcome_failure: dict | None = None
+     verified_zero: str | None = None
++    case_evidence: dict | None = None
+ 
+ 
+ @dataclass
+--- a/src/job_search_helper/company_repair_checkpoint.py
++++ b/src/job_search_helper/company_repair_checkpoint.py
+@@ -64,6 +64,8 @@
+         "outcome_failure": item.get("outcome_failure"),
+         "fields": {field: item.get(field) for field in _FIELDS},
+     }
++    if item.get("case_evidence") is not None:
++        data["case_evidence"] = item["case_evidence"]
+     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+     return sha256(encoded).hexdigest()
+ 
+--- a/src/job_search_helper/engine.py
++++ b/src/job_search_helper/engine.py
+@@ -10,6 +10,7 @@
+ import copy
+ import hashlib
+ import json
++import logging
+ import re
+ import sqlite3
+ import time
+@@ -119,6 +120,8 @@
+                 self.connection.execute("CREATE TABLE IF NOT EXISTS reviews (cycle TEXT, key TEXT, data TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(cycle,key))")
+                 from .ordinary_wrapper_queue import install
+                 install(self.connection)
++                self.connection.execute("""CREATE TABLE IF NOT EXISTS pending_partial_intake (
++                    cycle_id TEXT PRIMARY KEY)""")
+             if self.path != ":memory:":
+                 Path(db_path).chmod(0o600)
+ 
+@@ -134,10 +137,26 @@
+         row = self.connection.execute("SELECT data FROM cycles WHERE id=?", (cycle_id,)).fetchone()
+         return json.loads(row[0]) if row else None
+ 
++    def record_partial_cases(self, cycle_id, current_companies):
++        """Reconcile one durable terminal checkpoint in its own transaction."""
++        from .partial_wrapper_intake import install, record_cycle
++
++        if self.readonly:
++            raise ValueError("Partial intake requires a writable case store.")
++        with self.connection:
++            self.connection.execute("BEGIN IMMEDIATE")
++            cycle = self.cycle(cycle_id)
++            if cycle is None:
++                raise ValueError("Unknown partial intake cycle.")
++            install(self.connection)
++            count = record_cycle(self.connection, cycle, current_companies=current_companies)
++            self.connection.execute("DELETE FROM pending_partial_intake WHERE cycle_id=?", (cycle_id,))
++            return count
++
+     def cycles(self):
+         return [json.loads(row[0]) for row in self.connection.execute("SELECT data FROM cycles ORDER BY rowid")]
+ 
+-    def save_cycle(self, cycle, *, wrapper_request=None):
++    def save_cycle(self, cycle, *, wrapper_request=None, partial_intake=False):
+         # Large inventories live in the durable inbox, separately from compact
+         # control checkpoints so saving progress does not rewrite descriptions.
+         started = time.monotonic()
+@@ -148,6 +167,8 @@
+         with self.connection:
+             self.connection.execute("INSERT INTO cycles VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                                     (stored["id"], encoded))
++            if partial_intake:
++                self.connection.execute("INSERT OR IGNORE INTO pending_partial_intake VALUES (?)", (stored["id"],))
+             if wrapper_request is not None:
+                 from .ordinary_wrapper_queue import record
+                 item = stored['companies'][wrapper_request['company_id']]
+@@ -933,7 +954,30 @@
+         self._commit({"tab": "Scan Cycles", "identity": {"Cycle ID": cycle["id"]}, "values": values,
+                       "on_insert": {"Started At": cycle["started_at"], "Started By": "Local helper (single writer)"},
+                       "append_if_missing": True})
+-        self.state.save_cycle(cycle)
++        from .sqlite_repository import SQLiteRepository
++        if not isinstance(self.state, State) or not isinstance(self.repo, SQLiteRepository):
++            self.state.save_cycle(cycle)
++            return
++        from .partial_wrapper_intake import is_ordinary_terminal
++        from .ordinary_wrapper_queue import current_company_controls
++
++        # The checkpoint and its pending marker survive a crash together. Any
++        # later local sync can finish the small outstanding batch without a fetch.
++        self.state.save_cycle(cycle, partial_intake="partial" in stages and is_ordinary_terminal(cycle))
++        pending = self.state.connection.execute(
++            "SELECT cycle_id FROM pending_partial_intake ORDER BY rowid LIMIT 8").fetchall()
++        if pending:
++            try:
++                controls = current_company_controls(self.repo.db)
++            except (sqlite3.Error, ValueError) as exc:
++                logging.getLogger(__name__).warning("Partial intake controls unavailable (%s)", type(exc).__name__)
++                return
++            for (cycle_id,) in pending:
++                try:
++                    self.state.record_partial_cases(cycle_id, controls)
++                except (ValueError, sqlite3.Error) as exc:
++                    logging.getLogger(__name__).warning(
++                        "Partial request intake pending for %s (%s)", cycle_id, type(exc).__name__)
+ 
+     def assess_interrupted_cycle_recovery(self, cycle_id):
+         """Prove an exact recovery pause is currently safe without changing data."""
+--- a/src/job_search_helper/inbox.py
++++ b/src/job_search_helper/inbox.py
+@@ -14,6 +14,7 @@
+ import time
+ 
+ from .ats import validate_outcome_failure
++from .partial_wrapper_evidence import confirmed_page_example
+ from .title_audit import TITLE_AUDIT_SCHEMA, remember_title_audit
+ from .browser_progress import SCHEMA as BROWSER_PROGRESS_SCHEMA
+ from . import publication_receipts
+@@ -156,13 +157,15 @@
+                     self.connection.execute("INSERT INTO destination VALUES (?)", (spreadsheet_id,))
+                 self.connection.execute("""CREATE TABLE IF NOT EXISTS inventories (
+                     cycle TEXT, company TEXT, payload TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0,
+-                    outcome_failure TEXT,
++                    outcome_failure TEXT, case_evidence TEXT,
+                     PRIMARY KEY(cycle, company))""")
+                 inventory_columns = {row[1] for row in self.connection.execute(
+                     'PRAGMA table_info(inventories)')}
+                 if 'outcome_failure' not in inventory_columns:
+                     self.connection.execute(
+                         'ALTER TABLE inventories ADD COLUMN outcome_failure TEXT')
++                if 'case_evidence' not in inventory_columns:
++                    self.connection.execute('ALTER TABLE inventories ADD COLUMN case_evidence TEXT')
+                 self.connection.execute(TITLE_AUDIT_SCHEMA)
+                 self.connection.execute(BROWSER_PROGRESS_SCHEMA)
+                 self.connection.execute("""CREATE TABLE IF NOT EXISTS sync_plans (
+@@ -324,7 +327,7 @@
+         if self.path != ":memory:":
+             Path(path).chmod(0o600)
+ 
+-    def save(self, cycle, company, payload, *, outcome_failure=None):
++    def save(self, cycle, company, payload, *, outcome_failure=None, case_evidence=None):
+         started = time.monotonic()
+         encoded = json.dumps(payload, ensure_ascii=False)
+         validated_failure = validate_outcome_failure(outcome_failure)
+@@ -333,6 +336,13 @@
+         encoded_failure = (json.dumps(validated_failure, ensure_ascii=False,
+                                       sort_keys=True, separators=(',', ':'))
+                            if validated_failure is not None else None)
++        encoded_case = None
++        if case_evidence is not None:
++            if (not confirmed_page_example(case_evidence) or case_evidence["company_id"] != company
++                    or case_evidence["board"] != payload.get("source_url")
++                    or payload.get("inventory_status") != "partial"):
++                raise ValueError("Case evidence does not describe this saved inventory.")
++            encoded_case = json.dumps(case_evidence, sort_keys=True, separators=(",", ":"))
+         with self.lock:
+             try:
+                 with self.connection:
+@@ -340,13 +350,16 @@
+                     # checkpoint indexes refer to this exact ordering/content.
+                     cursor = self.connection.execute(
+                         "INSERT OR IGNORE INTO inventories "
+-                        "(cycle,company,payload,blocked,outcome_failure) VALUES (?,?,?,?,?)",
+-                        (cycle, company, encoded, 0, encoded_failure))
++                        "(cycle,company,payload,blocked,outcome_failure,case_evidence) VALUES (?,?,?,?,?,?)",
++                        (cycle, company, encoded, 0, encoded_failure, encoded_case))
+                     if cursor.rowcount:
+                         remember_title_audit(self.connection, company, payload)
+                 if cursor.rowcount:
+                     self.saved += 1
+                     self.payload_bytes += len(encoded.encode("utf-8"))
++                    return case_evidence
++                # A racing retry retained the original inventory and its evidence.
++                return self.get_case_evidence(cycle, company)
+             finally:
+                 self.checkpoint_seconds += time.monotonic() - started
+ 
+@@ -372,6 +385,18 @@
+         if validated is None:
+             raise ValueError('Durable inventory outcome failure envelope is invalid.')
+         return validated
++
++    def get_case_evidence(self, cycle, company):
++        with self.lock:
++            row = self.connection.execute(
++                "SELECT case_evidence FROM inventories WHERE cycle=? AND company=?", (cycle, company)
++            ).fetchone()
++        if row is None or row[0] is None:
++            return None
++        sample = json.loads(row[0])
++        if not confirmed_page_example(sample) or sample["company_id"] != company:
++            raise ValueError("Invalid durable case evidence.")
++        return sample
+ 
+     def cycles(self, include_blocked=False):
+         with self.lock:
+--- a/src/job_search_helper/komatsu.py
++++ b/src/job_search_helper/komatsu.py
+@@ -10,6 +10,7 @@
+ from html.parser import HTMLParser
+ from urllib.parse import urljoin, urlsplit, urlunsplit
+ from .ats import FetchError, HTTPResponse, HTTPTransport, Inventory, _base, text
++from .partial_wrapper_evidence import page_example
+ 
+ SOURCE = "https://komatsu.jobs/viewalljobs/"
+ SEARCH = "https://komatsu.jobs/services/recruiting/v1/jobs"
+@@ -68,6 +69,12 @@
+         raise FetchError(status, f"Komatsu public page unavailable: {url}")
+     return r.body.decode("utf-8", "replace")
+ 
++class _RangeMismatch(FetchError):
++    def __init__(self, offset, first, last, total, ids):
++        super().__init__("partial", "Komatsu HTML membership disagreed with its published range.")
++        self.sample = page_example(company_id="COMP-0240", board=SOURCE, offset=offset,
++                                   first=first, last=last, total=total, distinct_ids=ids)
++
+ def _html_page(client, start):
+     url=SOURCE if not start else f"{SOURCE}{start}/"; body=_get(client,url)
+     ranges=re.findall(r"Results\s*<b>\s*(\d+)\s*[–-]\s*(\d+)\s*</b>\s*of\s*<b>\s*(\d+)\s*</b>", body, re.I)
+@@ -80,7 +87,8 @@
+         if not canonical or not ident or not title.strip(): raise FetchError("partial", "Komatsu HTML board published a non-canonical job link.")
+         if ident in seen: raise FetchError("partial", "Komatsu HTML board repeated a posting identity.")
+         seen.add(ident); entries.append((ident,title.strip(),canonical))
+-    if len(entries) != last-first+1 or len(entries) != min(PAGE_SIZE,total-start): raise FetchError("partial", "Komatsu HTML membership disagreed with its published range.")
++    if len(entries) != last-first+1 or len(entries) != min(PAGE_SIZE,total-start):
++        raise _RangeMismatch(start, first, last, total, seen)
+     return total,entries
+ 
+ def _api_key(record):
+@@ -146,5 +154,8 @@
+             row=_base({"id":ident},"SuccessFactors",company_id,company); row.update(title=listed_title or title,url=detail_url,description=description,req_id=ident); return row
+         with ThreadPoolExecutor(max_workers=12) as pool: jobs=list(pool.map(detail,entries))
+         return Inventory("complete",jobs,f"Komatsu: reconciled {len(jobs)} HTML/API postings with canonical full bodies.",SOURCE,"SuccessFactors")
++    except _RangeMismatch as exc:
++        sample = exc.sample if company_id == "COMP-0240" and company.casefold() == "komatsu" else None
++        return Inventory(exc.status, [], exc.reason, SOURCE, "SuccessFactors", case_evidence=sample)
+     except FetchError as exc: return Inventory(exc.status,[],exc.reason,SOURCE,"SuccessFactors")
+     except (AttributeError,TypeError,ValueError): return Inventory("partial",[],"Komatsu public schema validation failed.",SOURCE,"SuccessFactors")
+--- a/src/job_search_helper/local_pipeline.py
++++ b/src/job_search_helper/local_pipeline.py
+@@ -360,7 +360,7 @@
+             # Installed configuration is cycle-owned admission evidence only.
+             # It must never enter the frozen F6 final/plan/receipt bytes.
+             final = {k: v for k, v in local_item.items()
+-                     if k not in {'jobs', 'outcome_failure', 'wrapper_observation_sha256', 'installed_source_configuration',
++                     if k not in {'jobs', 'outcome_failure', 'case_evidence', 'wrapper_observation_sha256', 'installed_source_configuration',
+                                   'source_configuration_mapping_fact',
+                                   'source_configuration_defect',
+                                   'source_configuration_qualification_evidence',
+@@ -725,6 +725,7 @@
+                 continue
+             item['stage'] = 'queued'
+             item.pop('outcome_failure', None)
++            item.pop('case_evidence', None)
+             from .company_repair_checkpoint import FIELD, ZERO_FIELD, PUBLICATION_FIELD
+             for companion in (FIELD, ZERO_FIELD, PUBLICATION_FIELD):
+                 item.pop(companion, None)
+@@ -774,12 +775,12 @@
+             # The owning worker alone publishes the assembled inventory. A
+             # durability failure must propagate rather than replace its result.
+             failure = validate_outcome_failure(result.outcome_failure)
+-            self.inbox.save(self.cid, cid, inventory_payload(result, company),
+-                            outcome_failure=failure)
++            case_evidence = self.inbox.save(self.cid, cid, inventory_payload(result, company),
++                                            outcome_failure=failure, case_evidence=result.case_evidence)
+             self.refresh_queue_status()
+             # The envelope is durably stored beside, but not inside, the F6
+             # inbox payload. The queue item remains only a live handoff.
+-            completed.put((cid, failure, result.verified_zero))
++            completed.put((cid, failure, result.verified_zero, case_evidence))
+             self.dashboard.worker_handoff(
+                 slot, company['Company'], len(result.jobs), status=result.status,
+                 pending_urls=len(result.browser_pending_urls),
+@@ -818,10 +819,11 @@
+                 try:
+                     completed_item = completed.get(timeout=.1)
+                     if isinstance(completed_item, tuple):
+-                        cid, failure, verified_zero = completed_item
++                        cid, failure, verified_zero, case_evidence = completed_item
+                         fresh_handoff = True
+                     else:
+                         cid, failure = completed_item, None
++                        case_evidence = self.inbox.get_case_evidence(self.cid, cid)
+                         fresh_handoff = False
+                 except Empty:
+                     if all(f.done() for f in workers):
+@@ -834,6 +836,10 @@
+                 else:
+                     handled.add(cid)
+                     item = self.cycle['companies'][cid]
++                    if case_evidence is not None:
++                        item['case_evidence'] = case_evidence
++                    else:
++                        item.pop('case_evidence', None)
+                     if fresh_handoff:
+                         if failure is not None:
+                             item['outcome_failure'] = failure
+--- a/src/job_search_helper/ordinary_wrapper_queue.py
++++ b/src/job_search_helper/ordinary_wrapper_queue.py
+@@ -1,4 +1,5 @@
+ """Index producer-stamped engineering observations in the scraper checkpoint transaction."""
++from collections import Counter
+ import json
+ import re
+ 
+@@ -32,3 +33,43 @@
+     row = db.execute("""SELECT observation_sha256,request FROM ordinary_wrapper_requests
+         WHERE cycle_id=? AND company_id=? AND source_revision=? AND failure_fingerprint=?""", identity).fetchone()
+     return row is not None and row[0] == observation and json.loads(row[1]) == request
++
++
++def current_company_controls(connection):
++    """Project unique local companies and claim presence without returning claim values."""
++    fields = ('Company ID', 'Company', 'Company Status', 'Official Careers URL', 'ATS / Source',
++              'Scan State', 'Automatic Retry?', 'Active Cycle ID')
++    claims = ('Claimed By', 'Claim Token', 'Claim Expires At')
++    columns = ['json_extract(data, ?)'] * len(fields)
++    columns += ["coalesce(json_extract(data, ?), '') != ''"] * len(claims)
++    headers = fields + claims
++    paths = [f'$."{field}"' for field in headers]
++    rows = connection.execute(
++        "SELECT " + ", ".join(columns) + " FROM records WHERE tab='Companies' LIMIT 2001",
++        paths,
++    ).fetchall()
++    if len(rows) > 2000:
++        raise ValueError('Company projection exceeds its bound')
++    counts = Counter(str(row[0] or '').strip().casefold() for row in rows)
++    return {row[0]: dict(zip(headers, row)) for row in rows
++            if row[0] and counts[str(row[0]).strip().casefold()] == 1}
++
++
++def read_partial_cases(db, *, companies=None, request_id=None):
++    """Read retained case history and apply the current local ownership/source controls."""
++    from .partial_wrapper_intake import read_cases
++
++    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial_wrapper_cases'").fetchone():
++        return []
++    return read_cases(db, current_companies=companies, request_id=request_id)
++
++
++def linked_engineering_requests(db, request_ids, *, companies):
++    """Resolve public request IDs, retaining each company's separate occurrence evidence."""
++    results = []
++    for request_id in sorted(request_ids):
++        members = read_partial_cases(db, companies=companies, request_id=request_id)
++        # A held request remains traceable through read_partial_cases.
++        if any(member['status'] == 'request' for member in members):
++            results.append({'request_id': request_id, 'cases': members})
++    return results
+--- /dev/null
++++ b/src/job_search_helper/partial_wrapper_evidence.py
+@@ -0,0 +1,146 @@
++"""Bounded evidence for a specific rejected Jobs2Web HTML listing shape."""
++
++from hashlib import sha256
++import json
++import re
++
++from .company_repair_checkpoint import SAVED_PARTIAL_REF, project_saved_partial
++
++
++PAGE_CODE = "jobs2web_short_complete_listing_range"
++KOMATSU_OPERATION = "komatsu-html/jobTitle-link/fixed-50-row-page/v1"
++SHARED_OPERATION = "successfactors-html/jobTitle-link/fixed-25-row-page/v1"
++# Exact, reviewed dispatch paths for these two parser implementations. The
++# public board and employer name themselves come from the existing route map.
++_ROUTES = {
++    "COMP-0240": (KOMATSU_OPERATION, 50),
++    "COMP-0120": (SHARED_OPERATION, 25),
++    "COMP-0146": (SHARED_OPERATION, 25),
++}
++_SHA = re.compile(r"[a-f0-9]{64}")
++_COMPANY = re.compile(r"COMP-[0-9]{4,}")
++_NUMBERS = {"offset", "first", "last", "total", "distinct_count"}
++_SAMPLE = _NUMBERS | {"board", "company_id", "operation", "card_aliases"}
++_ENVELOPE = {"company_id", "source_revision", "checkpoint_ref", "sample"}
++
++
++def _digest(value):
++    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++    return sha256(raw.encode()).hexdigest()
++
++
++def _matches(pattern, value):
++    return isinstance(value, str) and pattern.fullmatch(value) is not None
++
++
++def page_example(*, company_id, board, offset, first, last, total, distinct_ids, operation=KOMATSU_OPERATION):
++    """Keep only the validated range and source-specific anonymized ID shape."""
++    if (not isinstance(distinct_ids, (list, tuple, set, frozenset))
++            or not 0 < len(distinct_ids) < 50
++            or any(not isinstance(ident, str) or not re.fullmatch(r"[0-9]{3,25}", ident) for ident in distinct_ids)
++            or len(set(distinct_ids)) != len(distinct_ids)):
++        return None
++    aliases = sorted(str(10**18 + int(_digest([board, ident])[:15], 16)) for ident in distinct_ids)
++    sample = {
++        "company_id": company_id, "board": board, "operation": operation,
++        "offset": offset, "first": first, "last": last, "total": total,
++        "distinct_count": len(distinct_ids), "card_aliases": aliases,
++    }
++    return sample if confirmed_page_example(sample) else None
++
++
++def confirmed_page_example(sample):
++    """The page's distinct canonical IDs fill its range, but the parser demands more.
++
++    A changing total, an unvisited next page, or fewer parsed IDs than the
++    published range alone cannot establish this particular defect.
++    """
++    if (type(sample) is not dict or set(sample) != _SAMPLE
++            or not _matches(_COMPANY, sample["company_id"]) or sample["company_id"] not in _ROUTES
++            or any(type(sample[key]) is not int for key in _NUMBERS)):
++        return False
++    from .company_sources import REPAIRS
++    operation, width = _ROUTES[sample["company_id"]]
++    if sample["operation"] != operation or sample["board"] != REPAIRS[sample["company_id"]]["url"]:
++        return False
++    aliases = sample["card_aliases"]
++    if (type(aliases) is not list or not 0 < len(aliases) == sample["distinct_count"] < width
++            or any(not isinstance(ident, str) or not re.fullmatch(r"[0-9]{19}", ident) for ident in aliases)
++            or sorted(set(aliases)) != aliases):
++        return False
++    offset, first, last, total = (sample[k] for k in ("offset", "first", "last", "total"))
++    return (0 <= offset < 100 * width and offset % width == 0 and 0 < first == offset + 1 <= last < total
++            and total <= 1_000_000 and sample["distinct_count"] == last - first + 1
++            and sample["distinct_count"] < min(width, total - offset))
++
++
++def _reproduces(sample):
++    """Replay this bounded structural example against its actual listing parser."""
++    from .ats import FetchError, HTTPResponse
++    from .komatsu import _html_page, _RangeMismatch
++    from .successfactors import _listing
++
++    header = f"Results <b>{sample['first']} – {sample['last']}</b> of <b>{sample['total']}</b>"
++    links = "".join(f'<a class="jobTitle-link" href="/job/role/{ident}/">Role</a>'
++                    for ident in sample["card_aliases"])
++
++    class Page:
++        def get(self, url):
++            return HTTPResponse(200, (header + links).encode())
++
++    try:
++        if sample["operation"] == KOMATSU_OPERATION:
++            _html_page(Page(), sample["offset"])
++        else:
++            _listing(Page(), sample["board"], sample["offset"], company_id=sample["company_id"])
++    except FetchError as exc:
++        replay = exc.sample if isinstance(exc, _RangeMismatch) else getattr(exc, "case_evidence", None)
++        return (confirmed_page_example(replay)
++                and all(replay[key] == sample[key] for key in _SAMPLE - {"card_aliases"}))
++    return False
++
++
++def verified_defect(evidence, *, company_id, source_revision, checkpoint_ref):
++    """Verify a scoped artifact obtained from the native binder or trusted investigator.
++
++    The evidence ID detects substitution after capture. Permission to supply
++    an investigation artifact and current queue admission belong to the caller.
++    """
++    if (type(evidence) is not dict or set(evidence) != _ENVELOPE | {"evidence_id"}
++            or not _matches(_COMPANY, company_id) or not _matches(_SHA, source_revision)
++            or not isinstance(checkpoint_ref, str) or not checkpoint_ref.startswith(SAVED_PARTIAL_REF)
++            or not _matches(_SHA, checkpoint_ref[len(SAVED_PARTIAL_REF):])
++            or evidence["company_id"] != company_id or evidence["source_revision"] != source_revision
++            or evidence["checkpoint_ref"] != checkpoint_ref or not confirmed_page_example(evidence["sample"])
++            or evidence["sample"]["company_id"] != company_id
++            or evidence["evidence_id"] != _digest({k: evidence[k] for k in _ENVELOPE})):
++        return None
++    return _digest([PAGE_CODE, evidence["sample"]["operation"]])
++
++
++def bind_supplied_evidence(cycle, company_id, item, sample):
++    """Attach a trusted, employer-specific example to an exact native occurrence."""
++    if not confirmed_page_example(sample) or sample["company_id"] != company_id:
++        return None
++    projection, _, ref = project_saved_partial(cycle, company_id, item)
++    if (projection is None or item.get("ats") != "SuccessFactors"
++            or projection["source_url"] != sample["board"]):
++        return None
++    from .company_repair_shadow import _frozen_company
++    from .company_sources import REPAIRS, repair_source
++    try:
++        row = _frozen_company(company_id, item, {})
++    except ValueError:
++        return None
++    _, board, _ = repair_source(row["ATS / Source"], row["Official Careers URL"], company_id, row["Company"])
++    if row["Company"] != REPAIRS[company_id]["company"] or board != sample["board"] or not _reproduces(sample):
++        return None
++    evidence = {"company_id": company_id, "source_revision": item["outcome_source_revision"],
++                "checkpoint_ref": ref, "sample": dict(sample)}
++    evidence["evidence_id"] = _digest(evidence)
++    return evidence
++
++
++def bind_checkpoint_evidence(cycle, company_id, item):
++    """Read the direct producer's sample only after its native checkpoint verifies."""
++    return bind_supplied_evidence(cycle, company_id, item, item.get("case_evidence"))
+--- /dev/null
++++ b/src/job_search_helper/partial_wrapper_intake.py
+@@ -0,0 +1,352 @@
++"""Account for saved ordinary partials and evidence-backed repair requests.
++
++All writes use the caller's State database and transaction. These records
++carry no scheduler or publication authority.
++"""
++from datetime import datetime
++import hashlib
++import json
++import re
++
++from .ats import validate_outcome_failure
++from .company_events import source_revision
++from .company_repair_checkpoint import project_saved_partial
++from .company_repair_shadow import _frozen_company
++from .ordinary_wrapper_queue import present
++from .partial_wrapper_evidence import bind_checkpoint_evidence, bind_supplied_evidence, verified_defect
++from .wrapper_handoff import CYCLE_ID, WRAPPER_CATEGORIES, wrapper_request_facts
++
++
++_REASONS = {
++    'existing_request': 'The scraper already recorded a repair request for this failure.',
++    'verified_defect': 'A saved listing example shows which page-size check rejected the published range.',
++    'inspect_details': 'Which pending links were attempted, and what prevented collection of a verified posting?',
++    'inspect_listing': 'Where did listing discovery stop, and what evidence identifies the next listing page?',
++    'inspect_coverage': 'Which part of the employer listing or job detail was incomplete?',
++    'missing_source': 'The saved result lacks verified employer and source information.',
++    'missing_checkpoint': 'The saved collection checkpoint is missing or does not verify.',
++    'access': 'The saved source observation records an access restriction.',
++    'transport': 'The saved source observation records a temporary connection failure.',
++    'unconfirmed_request': 'The original repair request and its saved producer evidence could not be matched.',
++    'unavailable': 'Current company controls could not be verified.',
++    'claimed': 'Another owner has a claim on this company.',
++    'manual_hold': 'The company is on manual hold.',
++    'source_changed': 'The current employer, active status or configured source differs from the saved observation.',
++    'later_cycle': 'The current company points to another scan. The saved issue needs current evidence.',
++}
++_HOLDS = set(_REASONS) - {'existing_request', 'verified_defect', 'inspect_details', 'inspect_listing', 'inspect_coverage'}
++_SPECIAL = ('company_event', 'operator_request', 'repair_retry', 'temporary_retry',
++            'recovery_pause', 'retained_work_exception', 'selected_retry_reservation_sha256')
++
++
++def _digest(value):
++    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
++    return hashlib.sha256(encoded.encode()).hexdigest()
++
++
++def install(db):
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_cases(
++        case_id TEXT PRIMARY KEY, company_id TEXT NOT NULL, company TEXT NOT NULL,
++        source_revision TEXT NOT NULL, configured_source TEXT NOT NULL,
++        status TEXT NOT NULL, reason_code TEXT NOT NULL, request_id TEXT, request TEXT)""")
++    db.execute("""CREATE INDEX IF NOT EXISTS partial_wrapper_case_request
++        ON partial_wrapper_cases(request_id)""")
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_occurrences(
++        cycle_id TEXT NOT NULL, company_id TEXT NOT NULL, case_id TEXT NOT NULL,
++        observed_at TEXT NOT NULL, checkpoint_ref TEXT, evidence_id TEXT,
++        producer_evidence TEXT, native_request TEXT, evidence_origin TEXT, PRIMARY KEY(cycle_id,company_id))""")
++    db.execute("""CREATE INDEX IF NOT EXISTS partial_wrapper_occurrence_case
++        ON partial_wrapper_occurrences(case_id)""")
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_requests(
++        request_id TEXT PRIMARY KEY, defect_key TEXT NOT NULL UNIQUE)""")
++
++
++def is_ordinary_terminal(cycle):
++    cycle_id, members = cycle.get('id'), cycle.get('companies')
++    if (not isinstance(cycle_id, str) or not CYCLE_ID.fullmatch(cycle_id)
++            or cycle.get('status') not in {'Complete', 'Complete with exceptions'}
++            or not isinstance(members, dict) or not members or not cycle.get('completed_at')
++            or any(cycle.get(k) is not None for k in _SPECIAL)
++            or any(not isinstance(v, dict) or v.get('stage') not in
++                   {'complete','partial','blocked','failed','unsupported','paused'} for v in members.values())):
++        return False
++    request = cycle.get('start_request_id')
++    if not isinstance(request, str):
++        return False
++    if cycle.get('all') is True:
++        return request.startswith('start-')
++    return (cycle.get('all') is False and len(members) == 1
++            and re.fullmatch(r'ordinary-scoped:[A-Za-z0-9][A-Za-z0-9._-]{0,80}', request) is not None)
++
++
++def _controls(company, name, revision, configured_source, row, cycles):
++    if not isinstance(row, dict) or row.get('Company ID') != company:
++        return 'unavailable'
++    if (row.get('Company') != name or row.get('Official Careers URL') != configured_source
++            or str(row.get('Company Status', '')).strip().casefold() != 'active'
++            or source_revision(row) != revision):
++        return 'source_changed'
++    if any(row.get(key) for key in ('Claimed By', 'Claim Token', 'Claim Expires At')):
++        return 'claimed'
++    if (str(row.get('Scan State', '')).strip().casefold() == 'blocked / manual review'
++            and str(row.get('Automatic Retry?', '')).strip().casefold() == 'no'):
++        return 'manual_hold'
++    if row.get('Active Cycle ID') and row['Active Cycle ID'] not in cycles:
++        return 'later_cycle'
++    return None
++
++
++def _company(rows, cid):
++    return rows(cid) if callable(rows) else rows.get(cid)
++
++
++def _symptom(item):
++    # Save no raw text. Strip variable replay noise while keeping the failed
++    # operation distinct (e.g. a missing listing total vs. a missing detail).
++    text = str(item.get('reason') or '').casefold()
++    text = re.sub(r'https?://[^\s]+', ' <url> ', text)
++    text = re.sub(r'verified company source repair:\s*<url>\s*[.]?', '', text)
++    text = re.sub(r'direct fetch returned (?:partial|unsupported|failed|blocked):\s*', '', text)
++    text = re.sub(r'\bhttp\s+(\d{3})\b', lambda m: 'http_' + m[1], text)
++    text = re.sub(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{16,}\b', '<id>', text)
++    text = re.sub(r'\b\d+(?:[.,]\d+)*\b', '#', text)
++    return ' '.join(text.split()).strip('. ')
++
++
++def _case_identity(cid, item, native, failure):
++    if native is not None:
++        symptom = ['native', native['failure_fingerprint']]
++    elif failure:
++        symptom = [item.get('source_url'), failure['category'], failure['evidence_code']]
++    else:
++        symptom = [item.get('ats'), item.get('source_url'), _symptom(item)]
++    return 'PWC-' + _digest([cid, item.get('company'), item.get('outcome_source_revision'), symptom])
++
++
++def _disposition(frozen, ref, native, item, failure):
++    if not frozen:
++        return 'missing_source'
++    if not ref or item.get('locally_processed') is not True:
++        return 'missing_checkpoint'
++    if native:
++        return 'existing_request'
++    if failure:
++        if failure['category'] == 'access_denied':
++            return 'access'
++        if failure['category'] == 'temporary_transport':
++            return 'transport'
++        if failure['category'] in WRAPPER_CATEGORIES:
++            return 'unconfirmed_request'
++    # An explicit restriction or transport error is enough to hold work;
++    # free-form text can never establish a coding request.
++    message = str(item.get('reason') or '')
++    if re.search(r'\b(?:http (?:401|403)|access (?:was )?denied|human verification|captcha)\b', message, re.I):
++        return 'access'
++    if re.search(r'\b(?:http 429|timed out|network/timeout failure|tls verification or connection failed)\b',
++                 message, re.I):
++        return 'transport'
++    if item.get('browser_pending_urls'):
++        return 'inspect_details'
++    return 'inspect_listing' if item.get('browser_discovery_incomplete') else 'inspect_coverage'
++
++
++def _status(reason):
++    if reason in _HOLDS:
++        return 'hold'
++    return 'request' if reason in {'existing_request', 'verified_defect'} else 'investigation'
++
++
++def _promote(db, case_id, evidence, cid, revision, ref):
++    key = verified_defect(evidence, company_id=cid, source_revision=revision, checkpoint_ref=ref)
++    if not key:
++        return None
++    request_id = 'PWR-' + key
++    # Acquire the existing case first. A held, owned, or previously linked
++    # investigation can never create another group or change its linkage.
++    changed = db.execute("""UPDATE partial_wrapper_cases
++        SET status='request', reason_code='verified_defect', request_id=?
++        WHERE case_id=? AND status='investigation' AND request_id IS NULL""", (request_id, case_id))
++    if changed.rowcount:
++        db.execute("""INSERT INTO partial_wrapper_requests VALUES (?,?)
++            ON CONFLICT(request_id) DO NOTHING""", (request_id, key))
++    return request_id if changed.rowcount else None
++
++
++def record_cycle(db, cycle, *, current_companies=None):
++    """Record each terminal partial once in the transaction saving this native cycle."""
++    if not is_ordinary_terminal(cycle):
++        return 0
++    count = 0
++    for cid, item in cycle['companies'].items():
++        if not isinstance(item, dict) or item.get('stage') != 'partial':
++            continue
++        previous = db.execute("""SELECT 1 FROM partial_wrapper_occurrences
++            WHERE cycle_id=? AND company_id=?""", (cycle['id'], cid)).fetchone()
++        if previous:
++            continue
++        try:
++            frozen = _frozen_company(cid, item, {})
++        except (TypeError, ValueError):
++            frozen = None
++        _, _, ref = project_saved_partial(cycle, cid, item)
++        native = wrapper_request_facts(cycle, frozen) if frozen else None
++        if native and not present(db, native, item.get('wrapper_observation_sha256')):
++            native = None
++        failure = validate_outcome_failure(item.get('outcome_failure'))
++        case_id = _case_identity(cid, item, native, failure)
++        reason = _disposition(frozen, ref, native, item, failure)
++        revision = item.get('outcome_source_revision') or ''
++        name = item.get('company') or ''
++        source = item.get('requested_url') or ''
++        control = 'unavailable' if current_companies is None else _controls(
++            cid, name, revision, source, _company(current_companies, cid), {cycle['id']})
++        # Preserve a hold actually observed at collection. A later active
++        # cycle is a read-time freshness fact, not a permanent hold on a case.
++        if control in {'claimed', 'manual_hold'} and reason not in _HOLDS and not native:
++            reason = control
++        native_id = None
++        if native:
++            native_id = 'NATIVE-' + _digest([cid, revision, native['failure_fingerprint']])
++        native_json = json.dumps(native, sort_keys=True) if native else None
++        db.execute("""INSERT INTO partial_wrapper_cases VALUES (?,?,?,?,?,?,?,?,?)
++            ON CONFLICT(case_id) DO NOTHING""",
++            (case_id, cid, name, revision, source, _status(reason), reason, native_id, native_json))
++        evidence = bind_checkpoint_evidence(cycle, cid, item) if frozen and ref else None
++        evidence_id = evidence['evidence_id'] if evidence else None
++        if native:
++            evidence_id = item['wrapper_observation_sha256']
++        db.execute("""INSERT INTO partial_wrapper_occurrences VALUES (?,?,?,?,?,?,?,?,?)""",
++                   (cycle['id'], cid, case_id, item.get('fetched_at') or cycle['completed_at'],
++                    ref, evidence_id, json.dumps(evidence, sort_keys=True) if evidence else None, native_json, None))
++        if reason in {'manual_hold', 'claimed'}:
++            db.execute("""UPDATE partial_wrapper_cases SET status='hold',reason_code=?
++                WHERE case_id=? AND status='investigation'""", (reason, case_id))
++        if evidence and not control and reason not in _HOLDS:
++            _promote(db, case_id, evidence, cid, revision, ref)
++        count += 1
++    return count
++
++
++def supply_evidence(db, case_id, cycle_id, *, current_company, evidence_cycle_id=None):
++    """Attach an authentic producer example to an existing investigation.
++
++    A later saved observation may supply new evidence for the original
++    occurrence. Preserve its independent origin and leave native cycles intact.
++    """
++    db.execute('SAVEPOINT supply_partial_wrapper_evidence')
++    try:
++        result = _supply_evidence(db, case_id, cycle_id, current_company, evidence_cycle_id or cycle_id)
++    except BaseException:
++        db.execute('ROLLBACK TO supply_partial_wrapper_evidence')
++        raise
++    finally:
++        db.execute('RELEASE supply_partial_wrapper_evidence')
++    return result
++
++
++def _supply_evidence(db, case_id, cycle_id, current_company, evidence_cycle_id):
++    """Promote using evidence sealed in this case's specified native occurrence.
++
++    The caller supplies identifiers and current controls. We reread the
++    actual saved cycle, verifying its checkpoint and the originating case.
++    An arbitrary evidence dictionary or self-declared digest grants no authority.
++    """
++    row = db.execute("""SELECT c.company_id,c.company,c.source_revision,c.configured_source,
++        c.status,c.request_id,o.checkpoint_ref,o.evidence_id,o.evidence_origin,s.data
++        FROM partial_wrapper_cases c JOIN partial_wrapper_occurrences o USING(case_id)
++        JOIN cycles s ON s.id=o.cycle_id WHERE c.case_id=? AND o.cycle_id=?""",
++        (case_id, cycle_id)).fetchone()
++    if not row:
++        return None
++    cid, name, revision, source, status, request_id, ref, evidence_id, origin_json, data = row
++    if _controls(cid, name, revision, source, current_company, {evidence_cycle_id}):
++        return None
++    if status == 'request' and request_id and request_id.startswith('PWR-') and evidence_id:
++        origin_cycle = json.loads(origin_json)['cycle_id'] if origin_json else cycle_id
++        return request_id if evidence_cycle_id == origin_cycle else None
++    if status != 'investigation' or request_id:
++        return None
++    cycle = json.loads(data)
++    if cycle.get('id') != cycle_id or not is_ordinary_terminal(cycle):
++        return None
++    item = cycle['companies'].get(cid)
++    if not item or item.get('stage') != 'partial':
++        return None
++    if evidence_cycle_id == cycle_id:
++        evidence = bind_checkpoint_evidence(cycle, cid, item)
++        if not evidence or evidence['evidence_id'] != evidence_id:
++            return None
++        return _promote(db, case_id, evidence, cid, revision, ref)
++
++    saved = db.execute('SELECT data FROM cycles WHERE id=?', (evidence_cycle_id,)).fetchone()
++    if saved is None or evidence_id is not None:
++        return None
++    donor = json.loads(saved[0])
++    if not is_ordinary_terminal(donor) or donor.get('id') != evidence_cycle_id:
++        return None
++    observed = donor['companies'].get(cid)
++    if (not isinstance(observed, dict) or observed.get('stage') != 'partial'
++            or observed.get('locally_processed') is not True
++            or _case_identity(cid, observed, None, validate_outcome_failure(observed.get('outcome_failure'))) != case_id):
++        return None
++    try:
++        target_time = datetime.fromisoformat(item['fetched_at'].replace('Z', '+00:00'))
++        donor_time = datetime.fromisoformat(observed['fetched_at'].replace('Z', '+00:00'))
++        if target_time.tzinfo is None or donor_time.tzinfo is None or donor_time <= target_time:
++            return None
++    except (AttributeError, KeyError, TypeError, ValueError):
++        return None
++    original = bind_checkpoint_evidence(donor, cid, observed)
++    if not original or original['source_revision'] != revision:
++        return None
++    evidence = bind_supplied_evidence(cycle, cid, item, original['sample'])
++    if not evidence or evidence['checkpoint_ref'] != ref:
++        return None
++    linked = _promote(db, case_id, evidence, cid, revision, ref)
++    if linked:
++        origin = {'cycle_id': evidence_cycle_id, 'checkpoint_ref': original['checkpoint_ref'],
++                  'evidence_id': original['evidence_id']}
++        db.execute('''UPDATE partial_wrapper_occurrences SET evidence_id=?,producer_evidence=?,evidence_origin=?
++            WHERE case_id=? AND cycle_id=?''',
++            (evidence['evidence_id'], json.dumps(evidence, sort_keys=True), json.dumps(origin, sort_keys=True),
++             case_id, cycle_id))
++    return linked
++
++
++def read_cases(db, *, cycle_id=None, company_id=None, request_id=None, current_companies=None):
++    """Return selected cases with their complete occurrence and evidence history."""
++    where, args = [], []
++    if cycle_id is not None:
++        where.append('c.case_id IN (SELECT case_id FROM partial_wrapper_occurrences WHERE cycle_id=?)')
++        args.append(cycle_id)
++    for column, value in (('company_id', company_id), ('request_id', request_id)):
++        if value is not None:
++            where.append('c.' + column + '=?')
++            args.append(value)
++    sql = """SELECT c.case_id,c.company_id,c.company,c.source_revision,c.configured_source,
++        c.status,c.reason_code,c.request_id,c.request,
++        o.cycle_id,o.observed_at,o.checkpoint_ref,o.evidence_id,o.producer_evidence,o.native_request,o.evidence_origin
++        FROM partial_wrapper_cases c JOIN partial_wrapper_occurrences o USING(case_id)"""
++    if where:
++        sql += ' WHERE ' + ' AND '.join(where)
++    cases = {}
++    for (case_id, cid, name, revision, source, status, code, rid, request, cycle, stamp, ref,
++         evidence_id, evidence, native, origin) in db.execute(sql + ' ORDER BY c.case_id,o.observed_at,o.cycle_id', args):
++        if case_id not in cases:
++            cases[case_id] = dict(case_id=case_id, company_id=cid, company=name, source_revision=revision,
++                                  status=status, reason_code=code, reason=_REASONS[code], request_id=rid,
++                                  request=json.loads(request) if request else None, configured_source=source,
++                                  controls_checked=current_companies is not None, occurrences=[])
++        cases[case_id]['occurrences'].append(dict(
++            occurrence_id=f'{cycle}/{cid}', cycle_id=cycle, observed_at=stamp, checkpoint_ref=ref,
++            evidence_id=evidence_id, evidence=json.loads(evidence) if evidence else None,
++            evidence_origin=json.loads(origin) if origin else None,
++            request=json.loads(native) if native else None))
++    if current_companies is not None:
++        for case in cases.values():
++            code = _controls(case['company_id'], case['company'], case['source_revision'], case['configured_source'],
++                             _company(current_companies, case['company_id']),
++                             {o['cycle_id'] for o in case['occurrences']})
++            if code and case['status'] != 'hold':
++                case.update(status='hold', reason_code=code, reason=_REASONS[code])
++    return list(cases.values())
+--- a/src/job_search_helper/successfactors.py
++++ b/src/job_search_helper/successfactors.py
+@@ -16,6 +16,7 @@
+     FetchError, Inventory, _base, outcome_failure, text,
+ )
+ from .discovery import CareersTransport, public_careers_url
++from .partial_wrapper_evidence import SHARED_OPERATION, page_example
+ 
+ ABACO_SOURCE = "https://jobs.ametek.com/go/Abaco/8908500/?q=&sortColumn=referencedate&sortDirection=desc"
+ KOMATSU_SOURCE = "https://komatsu.jobs/viewalljobs/"
+@@ -228,7 +229,8 @@
+     })
+ 
+ 
+-def _listing(client, source, start, *, qualify_range=False, strict=False, page_size=PAGE_SIZE, adaptive=False):
++def _listing(client, source, start, *, qualify_range=False, strict=False, page_size=PAGE_SIZE, adaptive=False,
++             company_id=None):
+     # Jobs2Web boards are not uniform.  Leonardo DRS publishes its offset as
+     # a path segment (``.../8131200/25/``), not as a ``startrow`` query
+     # parameter.  Sending that parameter is silently ignored and would make
+@@ -287,7 +289,12 @@
+     expected_count=last-first+1
+     if len(entries) != expected_count: raise FetchError("partial", "SuccessFactors listing range disagrees with posting links.")
+     if source not in {"https://careers.thalesdsi.com/search/?q=", ABACO_SOURCE, KOMATSU_SOURCE} and len(entries) != min(page_size, max(0, total-start)):
+-        raise FetchError("partial", "SuccessFactors listing page size disagrees with published total.")
++        error = FetchError("partial", "SuccessFactors listing page size disagrees with published total.")
++        if page_size == PAGE_SIZE and not adaptive:
++            error.case_evidence = page_example(company_id=company_id, board=source, offset=start,
++                                               first=first, last=last, total=total, distinct_ids=seen,
++                                               operation=SHARED_OPERATION)
++        raise error
+     if source == KOMATSU_SOURCE and len(entries) != min(KOMATSU_PAGE_SIZE, max(0, total-start)):
+         raise FetchError("partial", "Komatsu listing page size disagrees with published total.")
+     return total,entries,last
+@@ -446,7 +453,7 @@
+                     raise FetchError('partial', 'Modern SuccessFactors continuation offset is outside the reviewed protocol.')
+                 return _modern_continuation(client, continuation, url, total)
+             return _listing(client, url, offset, qualify_range=qualify_range and offset == 0,
+-                            strict=strict, page_size=page_size, adaptive=adaptive)
++                            strict=strict, page_size=page_size, adaptive=adaptive, company_id=company_id)
+         total,first,_next=page_at(0)
+         if adaptive:
+             page_size = len(first)
+@@ -540,10 +547,10 @@
+                 if (check_total, check_entries, check_next) != (saved_total, saved_entries, saved_next):
+                     raise FetchError("partial", "SuccessFactors inventory changed during scan.")
+         else:
+-            check_total,check,_check_next=_listing(client,url,0)
++            check_total,check,_check_next=_listing(client,url,0,company_id=company_id)
+             if check_total != total or check != first: raise FetchError("partial","SuccessFactors inventory changed during scan.")
+         return Inventory("complete",jobs,f"SuccessFactors: retrieved {len(jobs)} complete postings and rechecked the public inventory.",url,"SuccessFactors")
+     except FetchError as e:
+         return Inventory(e.status if not jobs else "partial", jobs, e.reason, url, "SuccessFactors",
+-                         outcome_failure=e.outcome_failure)
++                         outcome_failure=e.outcome_failure, case_evidence=getattr(e, "case_evidence", None))
+     except (ValueError,TypeError,AttributeError): return Inventory("partial",jobs,"SuccessFactors public schema validation failed.",url,"SuccessFactors")
+--- a/tests/dashboard/test_repair_queue.py
++++ b/tests/dashboard/test_repair_queue.py
+@@ -1,5 +1,5 @@
+ from datetime import datetime, timezone
+-from monitoring_dashboard.repair_queue_probe import classify
++from monitoring_dashboard.repair_queue_probe import classify, partial_counts
+ from monitoring_dashboard.contract import normalize
+ from monitoring_dashboard.render import render
+ 
+@@ -31,3 +31,44 @@
+         assert label in html
+     raw['sources']['repair_queue']['data']['total']=9
+     assert normalize(raw,NOW)['sources']['repair_queue']['status']=='unavailable'
++
++
++def test_partial_case_links_are_counted_separately_from_attempts_and_occurrences():
++    cases = [
++        {'case_id': 'one', 'company_id': 'COMP-0525', 'status': 'request',
++         'reason_code': 'verified_defect', 'request_id': 'private-request',
++         'occurrences': [{'cycle_id': 'CYC-000000000001', 'evidence_id': 'private-evidence'},
++                         {'cycle_id': 'CYC-000000000002', 'checkpoint_ref': 'checkpoint'}]},
++        {'case_id': 'two', 'company_id': 'COMP-0002', 'status': 'hold',
++         'reason_code': 'manual_hold', 'request_id': 'private-request',
++         'occurrences': [{'cycle_id': 'CYC-000000000001', 'checkpoint_ref': 'checkpoint'}]},
++        {'case_id': 'three', 'company_id': 'COMP-0003', 'status': 'investigation',
++         'reason_code': 'inspect_details', 'reason': 'private case notes',
++         'occurrences': [{'cycle_id': 'CYC-000000000001', 'checkpoint_ref': None}]},
++    ]
++    fields = ('total', 'waiting', 'selected', 'blocked', 'other_holds', 'awaiting_validation',
++              'validated', 'task_queued', 'task_active', 'task_blocked', 'task_other_holds',
++              'task_awaiting_validation')
++    data = dict.fromkeys(fields, 0)
++    data['partials'] = partial_counts(cases)
++    assert data['partials'] == {
++        'cases': 3, 'occurrences': 4, 'with_evidence': 3, 'request_cases': 1,
++        'investigations': 1, 'holds': 1, 'requests': 1, 'current_requests': 1, 'shared_requests': 1,
++        'reasons': {'manual_hold': 1}, 'questions': {'inspect_details': 1},
++        'scans': {'CYC-000000000001': {'verified_defect': ['COMP-0525'], 'manual_hold': ['COMP-0002'],
++                                       'inspect_details': ['COMP-0003']},
++                  'CYC-000000000002': {'verified_defect': ['COMP-0525']}},
++    }
++    raw = {'version': 1, 'sources': {'repair_queue': {
++        'status': 'ok', 'sampled_at': NOW.isoformat(), 'interval_seconds': 60, 'data': data}}}
++    html = render(normalize(raw, NOW), fixture=True)
++    assert 'Partial scan cases' in html and 'Manual review required' in html
++    assert 'Why did job detail collection stop?' in html
++    assert 'private-' not in html and 'private case notes' not in html
++    assert html.count('COMP-0525') == 2
++    assert 'CYC-000000000001 · 3 partials' in html and 'CYC-000000000002 · 1 partial' in html
++    assert 'Hold · Manual review required</strong><br>COMP-0002' in html
++    data['partials']['scans']['CYC-000000000001']['manual_hold'] = ['COMP-0525']
++    assert 'Per-scan company details are unavailable.' in render(normalize(raw, NOW))
++    del data['partials']
++    assert 'Partial case counts are unavailable.' in render(normalize(raw, NOW))
+--- /dev/null
++++ b/tests/test_partial_wrapper_evidence.py
+@@ -0,0 +1,116 @@
++import copy
++import json
++import sqlite3
++
++import pytest
++
++from job_search_helper.ats import HTTPResponse, fetch_inventory
++from job_search_helper.browser_scraper import with_browser_fallback
++from job_search_helper.company_events import canonical_company_fact, source_revision
++from job_search_helper.company_repair_checkpoint import FIELD, capture_checkpoint, project_saved_partial
++from job_search_helper.company_sources import REPAIRS
++from job_search_helper.engine import inventory_payload
++from job_search_helper.inbox import InventoryInbox
++from job_search_helper.partial_wrapper_evidence import (
++    bind_checkpoint_evidence, bind_supplied_evidence, verified_defect,
++)
++
++
++class TwoCards:
++    """Synthetic public structural example, no network or employer content."""
++
++    def __init__(self, last=2):
++        self.last = last
++        self.requests = []
++
++    def get(self, url):
++        self.requests.append(url)
++        links = ''.join(f'<a class="jobTitle-link" href="/job/role/{i}/">Role</a>'
++                        for i in (1001, 1002))
++        return HTTPResponse(200, f'Results <b>1 – {self.last}</b> of <b>70</b>{links}'.encode())
++
++
++def saved_page(cid, last=2):
++    route = REPAIRS[cid]
++    requested = route["expected_url"] or route["expected_urls"][0]
++    row = {"Company ID": cid, "Company": route["company"], "Official Careers URL": requested,
++           "ATS / Source": route["ats"], "Company Status": "Active"}
++    client = TwoCards(last)
++    fetch = with_browser_fallback(lambda *args: fetch_inventory(*args, transport=client,
++                                                                 discovery_transport=client))
++    result = fetch(route["ats"], requested, cid, row["Company"])
++    assert result.status == "partial" and result.outcome_failure is None
++    assert client.requests == [route["url"]]
++    payload = inventory_payload(result, row)
++    assert "case_evidence" not in payload
++    item = {**payload, "stage": "partial", "company": row["Company"], "durable_inventory": True,
++            "outcome_source_revision": source_revision(row), "outcome_source_fact": canonical_company_fact(row)}
++    if result.case_evidence is not None:
++        item["case_evidence"] = result.case_evidence
++    cycle = {"id": "CYC-000000000123", "companies": {cid: item},
++             "runtime_binding": {"source_manifest_sha256": "a" * 64}}
++    item[FIELD] = capture_checkpoint(cycle, cid, item, payload)
++    return cycle, item, payload
++
++
++def test_fixed_page_branch_examples_bind_and_compare():
++    keys = {}
++    examples = {}
++    for cid in ("COMP-0240", "COMP-0120", "COMP-0146"):
++        cycle, item, _ = saved_page(cid)
++        evidence = bind_checkpoint_evidence(cycle, cid, item)
++        assert evidence is not None
++        source = item["outcome_source_revision"]
++        _, _, ref = project_saved_partial(cycle, cid, item)
++        keys[cid] = verified_defect(evidence, company_id=cid, source_revision=source, checkpoint_ref=ref)
++        examples[cid] = evidence["evidence_id"]
++        assert keys[cid] and not verified_defect(evidence, company_id=cid, source_revision="0"*64,
++                                                 checkpoint_ref=ref)
++        assert not verified_defect(evidence, company_id=cid, source_revision=source, checkpoint_ref="old")
++        item["case_evidence"]["total"] += 1
++        assert bind_checkpoint_evidence(cycle, cid, item) is None
++    assert keys["COMP-0120"] == keys["COMP-0146"] != keys["COMP-0240"]
++    assert len(set(examples.values())) == 3
++
++
++def test_incomplete_card_coverage_and_wrong_employer_stay_unconfirmed():
++    cid = "COMP-0120"
++    cycle, item, _ = saved_page(cid, last=3)
++    assert "case_evidence" not in item
++    assert not bind_checkpoint_evidence(cycle, cid, item)
++    _, other, _ = saved_page("COMP-0146")
++    assert not bind_supplied_evidence(cycle, cid, item, other["case_evidence"])
++    mislabeled = dict(other["case_evidence"], company_id=cid)
++    assert not bind_supplied_evidence(cycle, cid, item, mislabeled)
++
++
++def test_existing_inbox_migrates_without_changing_inventory_or_overwriting_evidence(tmp_path):
++    path = tmp_path / "inbox.sqlite3"
++    cid = "COMP-0240"
++    cycle, item, payload = saved_page(cid)
++    with sqlite3.connect(path) as old:
++        old.execute("CREATE TABLE inventories(cycle TEXT, company TEXT, payload TEXT, blocked INTEGER DEFAULT 0,"
++                    " outcome_failure TEXT, PRIMARY KEY(cycle, company))")
++        old.execute("INSERT INTO inventories VALUES ('old', ?, '{}', 0, NULL)", (cid,))
++    inbox = InventoryInbox(path, "fixture")
++    try:
++        assert inbox.get_case_evidence("old", cid) is None
++        sample = item["case_evidence"]
++        assert inbox.save(cycle["id"], cid, payload, case_evidence=sample) == sample
++        assert inbox.save(cycle["id"], cid, payload) == sample
++        invalid = copy.deepcopy(sample)
++        invalid["card_aliases"].clear()
++        with pytest.raises(ValueError, match="evidence"):
++            inbox.save("another", cid, payload, case_evidence=invalid)
++    finally:
++        inbox.close()
++    reopened = InventoryInbox(path, "fixture")
++    try:
++        assert reopened.get_case_evidence(cycle["id"], cid) == sample
++        encoded, original_failure = reopened.connection.execute(
++            "SELECT payload,outcome_failure FROM inventories WHERE cycle=? AND company=?", (cycle["id"], cid)
++        ).fetchone()
++        assert encoded == json.dumps(payload, ensure_ascii=False)
++        assert original_failure is None
++    finally:
++        reopened.close()
+--- /dev/null
++++ b/tests/test_partial_wrapper_intake.py
+@@ -0,0 +1,144 @@
++"""Saved-cycle repair intake, with no network, worker, or operational store."""
++import json
++import sqlite3
++
++from job_search_helper import ordinary_wrapper_queue as native_queue
++from job_search_helper.company_events import canonical_company_fact, source_revision
++from job_search_helper.company_repair_checkpoint import capture_checkpoint
++from job_search_helper.partial_wrapper_evidence import SHARED_OPERATION, page_example
++from job_search_helper.company_sources import REPAIRS
++from job_search_helper.partial_wrapper_intake import install, read_cases, record_cycle, supply_evidence
++from job_search_helper.wrapper_handoff import capture_wrapper_observation
++from job_search_helper.ats import outcome_failure
++
++
++def database():
++    db = sqlite3.connect(':memory:')
++    db.execute('CREATE TABLE cycles(id TEXT PRIMARY KEY,data TEXT NOT NULL)')
++    native_queue.install(db)
++    install(db)
++    return db
++
++
++def employer(cid):
++    if cid in REPAIRS:
++        return {'Company ID': cid, 'Company': REPAIRS[cid]['company'], 'Company Status': 'Active',
++                'ATS / Source': 'SuccessFactors', 'Official Careers URL': REPAIRS[cid]['expected_url']}
++    return {'Company ID': cid, 'Company': 'Fixture ' + cid, 'Company Status': 'Active',
++            'ATS / Source': 'SuccessFactors', 'Official Careers URL': f'https://{cid.lower()}.example/jobs/'}
++
++
++def checkpoint(number, rows, *, examples=(), scoped=False, native=(), reason='Listing membership disagreed with its published range.'):
++    id_ = f'CYC-{number:012X}'
++    cycle = {'id': id_, 'completed_at': f'2026-12-01T10:{number:02}:00Z', 'companies': {},
++             'all': not scoped, 'status': 'Complete with exceptions',
++             'start_request_id': ('ordinary-scoped:' if scoped else 'start-') + str(number),
++             'runtime_binding': {'release_id': f'REL-{number:024x}', 'source_manifest_sha256': f'{number:064x}'}}
++    for row in rows:
++        cid = row['Company ID']
++        source = row['Official Careers URL']
++        item = {'company': row['Company'], 'outcome_source_revision': source_revision(row),
++                'outcome_source_fact': canonical_company_fact(row), 'ats': 'SuccessFactors', 'reason': reason,
++                'stage': 'partial', 'inventory_status': 'partial', 'durable_inventory': True, 'locally_processed': True,
++                'fetched_at': cycle['completed_at'], 'source_url': source, 'requested_url': source,
++                'browser_pending_urls': [], 'browser_discovery_incomplete': False}
++        cycle['companies'][cid] = item
++        if cid in REPAIRS:
++            item['source_url'] = REPAIRS[cid]['url']
++        if cid in examples:
++            item['case_evidence'] = page_example(company_id=cid, board=item['source_url'], operation=SHARED_OPERATION, offset=0, first=1,
++                                                 last=2, total=51, distinct_ids=['1234', '5678'])
++        if cid in native:
++            item['outcome_failure'] = outcome_failure('adapter_regression', 'unhandled_public_job_links')
++            capture_wrapper_observation(cycle, row, item, item)
++        item['company_repair_checkpoint'] = capture_checkpoint(cycle, cid, item, dict(item, jobs=[]))
++    return cycle
++
++
++def save(db, cycle, *, rows=None):
++    with db:
++        db.execute('INSERT OR REPLACE INTO cycles VALUES (?,?)', (cycle['id'], json.dumps(cycle)))
++        return record_cycle(db, cycle, current_companies=rows)
++
++
++def test_later_native_proof_promotes_same_case_and_shared_reader_preserves_separate_examples():
++    db = database()
++    first, second, similar = map(employer, ['COMP-0120', 'COMP-0146', 'COMP-0003'])
++    rows = {row['Company ID']: row for row in (first, second, similar)}
++    original = checkpoint(1, [first, second, similar], examples=['COMP-0146'])
++    assert save(db, original, rows=rows) == 3
++    original_cases = {c['company_id']: c for c in read_cases(db)}
++    case = original_cases['COMP-0120']
++    assert case['status'] == original_cases['COMP-0003']['status'] == 'investigation'
++    request_id = original_cases['COMP-0146']['request_id']
++    assert request_id.startswith('PWR-')
++    newer = checkpoint(2, [first], examples=['COMP-0120'], scoped=True)
++    # A separately supplied, native saved observation has not been imported
++    # into the case ledger. The original case has no proof when supplied.
++    db.execute('INSERT INTO cycles VALUES (?,?)', (newer['id'], json.dumps(newer)))
++    with db:
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=second, evidence_cycle_id=newer['id']) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=dict(first, **{'Claimed By': 'fixture'}),
++                               evidence_cycle_id=newer['id']) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first, evidence_cycle_id=newer['id']) == request_id
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first, evidence_cycle_id=newer['id']) == request_id
++    assert save(db, newer, rows=rows) == 1
++    shared = read_cases(db, request_id=request_id)
++    assert len(shared) == 2
++    assert db.execute('SELECT COUNT(*) FROM partial_wrapper_requests').fetchone()[0] == 1
++    by_company = {c['company_id']: c for c in shared}
++    assert by_company['COMP-0120']['case_id'] == case['case_id']
++    occurrences = by_company['COMP-0120']['occurrences']
++    assert [o['cycle_id'] for o in occurrences] == [original['id'], newer['id']]
++    assert occurrences[0]['evidence_id']
++    assert occurrences[0]['evidence_origin'] == {
++        'cycle_id': newer['id'], 'evidence_id': occurrences[1]['evidence_id'],
++        'checkpoint_ref': occurrences[1]['checkpoint_ref']}
++    assert occurrences[0]['evidence_id'] != occurrences[1]['evidence_id']
++    assert occurrences[1]['evidence_id'] != by_company['COMP-0146']['occurrences'][0]['evidence_id']
++    assert read_cases(db, company_id='COMP-0003')[0]['request_id'] is None
++    assert save(db, original, rows=rows) == save(db, newer, rows=rows) == 0
++
++
++def test_hold_and_legacy_request_cannot_be_reopened_or_replaced():
++    db = database()
++    blocked, native, missing = map(employer, ['COMP-0120', 'COMP-0146', 'COMP-0003'])
++    cycle = checkpoint(1, [blocked, native, missing], examples=['COMP-0120'], native=['COMP-0146'])
++    item = cycle['companies']['COMP-0146']
++    request = capture_wrapper_observation(cycle, native, item, item)
++    native_queue.record(db, request, item['wrapper_observation_sha256'])
++    del cycle['companies']['COMP-0003']['outcome_source_fact']
++    held = dict(blocked, **{'Automatic Retry?': 'No', 'Scan State': 'Blocked / Manual Review'})
++    assert save(db, cycle, rows={r['Company ID']: r for r in (held, native, missing)}) == 3
++    cases = {c['company_id']: c for c in read_cases(db)}
++    assert cases['COMP-0120']['reason_code'] == 'manual_hold'
++    assert supply_evidence(db, cases['COMP-0120']['case_id'], cycle['id'], current_company=blocked) is None
++    assert cases['COMP-0003']['reason_code'] == 'missing_source'
++    assert cases['COMP-0146']['request'] == request
++    assert native_queue.present(db, request, item['wrapper_observation_sha256'])
++    later = dict(native, **{'Active Cycle ID': 'CYC-000000000077'})
++    protected = read_cases(db, company_id='COMP-0146', current_companies={'COMP-0146': later})[0]
++    assert protected['reason_code'] == 'later_cycle'
++    assert protected['request'] == request
++    assert protected['request_id'] == cases['COMP-0146']['request_id']
++
++
++def test_different_failure_gets_its_own_case_and_foreign_or_modified_checkpoint_cannot_promote():
++    db = database()
++    row = employer('COMP-0120')
++    original = checkpoint(1, [row], reason='Direct fetch returned partial: Listing stopped after 120 entries.')
++    repeated = checkpoint(3, [row], reason='Direct fetch returned partial: Listing stopped after 92 entries.')
++    example = checkpoint(2, [row], examples=['COMP-0120'], reason='A distinct inventory issue.')
++    save(db, original)
++    save(db, example)
++    save(db, repeated)
++    first = read_cases(db, cycle_id=original['id'])[0]
++    assert len(first['occurrences']) == 2
++    second = read_cases(db, cycle_id=example['id'])[0]
++    assert first['case_id'] != second['case_id']
++    assert supply_evidence(db, first['case_id'], example['id'], current_company=row) is None
++    example['companies']['COMP-0120']['case_evidence']['last'] = 3
++    db.execute('UPDATE cycles SET data=? WHERE id=?', (json.dumps(example), example['id']))
++    assert supply_evidence(db, second['case_id'], example['id'], current_company=row) is None
++    assert db.execute('SELECT count(*) FROM partial_wrapper_requests').fetchone()[0] == 0

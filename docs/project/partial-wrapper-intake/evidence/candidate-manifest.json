@@ -1,0 +1,81 @@
+{
+  "patch_sha256": "7c1bc595c8e1e7ae22b7aed5dd5caa041c8c0603da7721b01ce4c14d2dc8ed76",
+  "files": {
+    "dev/wrapper-coder/tools/sheet_wrapper_rows.py": {
+      "before": "5644fb45417d325e7875e7d34b0ec958fe6b77087b1a8ec6826380a8492d58f6",
+      "candidate": "63648147a91c0df5888a09956e99b8d14074a387a9066825b3ed36f7f3ee2fbb"
+    },
+    "docs/dashboard/DATA_SOURCE_MATRIX.md": {
+      "before": "c2041718a6873a8a3170bdef0ec92a387d52cfed9ecc334e9f8ba41fbd7d5a5d",
+      "candidate": "4eb6892e54727750e8b11160610e9822b67bdb4bd3eecf2754ca38a100dbab4f"
+    },
+    "monitoring_dashboard/contract.py": {
+      "before": "8f64a1cae6b5303a0b26d2e9d3bdef50bf3d776c49b658e78995207fb7176423",
+      "candidate": "1f432bd5d7a163091474d0ee2f4e12c028549c0c5f20ceb0dd8da3bcbd6442a7"
+    },
+    "monitoring_dashboard/deploy/launcher.py": {
+      "before": "e7c9abb2f8dc1971a520dc80750f857ea0c308900bbbffb6204b4709cac3b5ba",
+      "candidate": "addf58e88874d9f1349e3fe7f9ce86db3168584d927ce672e1145be9f4e388bd"
+    },
+    "monitoring_dashboard/render.py": {
+      "before": "2b14f88977439a09c992d8fd6361931dea7bd0959def1fa0a56da20d57cc4372",
+      "candidate": "8de0247b13b9255a5cf5151314966dce01830c3175e7c00e5d65575d42bb1b8f"
+    },
+    "monitoring_dashboard/repair_queue_probe.py": {
+      "before": "d48189b2c5f60173af0704de07bc190fb8de748c44ea06bc8561f336212571cb",
+      "candidate": "382672e73af6e3649d27fdf4bc436d1d27e36104b9b7b4d96e25231cb9d0a7bf"
+    },
+    "src/job_search_helper/ats.py": {
+      "before": "3b63e5f94f3a5e1f88b7cd6c00d7fcfb2d1c03b04434aac7fc0659d8af00f777",
+      "candidate": "444872d8de92f92cdbb6a877305340ede52777f3537cd490899704b3b1509768"
+    },
+    "src/job_search_helper/company_repair_checkpoint.py": {
+      "before": "04c81358fe845396c4fa3d562be1e85ed47f83af53ecf5336ba8cc65371f0487",
+      "candidate": "2f0ff59dac4a1e088908bc0e2abf3c0d9efd046ae38e755b5d3a4973f4b9e4a2"
+    },
+    "src/job_search_helper/engine.py": {
+      "before": "71ae5f122c1b9a0b55cc8beb25647040670b6044b8a04f36069bd8f064e58977",
+      "candidate": "82c572dbe3d2162b95d7e4804157a65fb2114e15a863b8c4d4c6b39f8c400c21"
+    },
+    "src/job_search_helper/inbox.py": {
+      "before": "771c07528477bcc52f45940e3393841f6ec1fdf9dffe6140b6ec37a62518c726",
+      "candidate": "843c4c47706700a4f6124070a6030a8f056642645bd80c1d91216b3097dc65b9"
+    },
+    "src/job_search_helper/komatsu.py": {
+      "before": "a445eb4baec44ddfc4cbe43ccab4b10a2ffa5c76d9bf9cbf9ee0b759d2b9bff6",
+      "candidate": "95a2243abe13411f3ccfadaf3d66f2aca7a6f6ac25a25a58a61b23937e622710"
+    },
+    "src/job_search_helper/local_pipeline.py": {
+      "before": "f8356f5fa2dce10eadd5e82ba1ff6138aff07582c9844ba750fad299fc7778b0",
+      "candidate": "654dc708d20e059c75ab6e49dc009e29e9ed5fb4f6e9ed604a5b087ea2e67f96"
+    },
+    "src/job_search_helper/ordinary_wrapper_queue.py": {
+      "before": "740d32a29d48263b48de57ae9bfea62e25380b4df44c7651435483e9f0139401",
+      "candidate": "3ccf7da1a75f5e924d6faf7b693b3342d87e985cbc85d6fa29eaf84291524763"
+    },
+    "src/job_search_helper/partial_wrapper_evidence.py": {
+      "before": null,
+      "candidate": "bb900f8d8dc8bb64196346c6767445f805e3ac40197e4777d529306a992527b6"
+    },
+    "src/job_search_helper/partial_wrapper_intake.py": {
+      "before": null,
+      "candidate": "8c8511d53c2e681bda2337b348e736d5a74581f3e28295f075c304d7ed90ffaa"
+    },
+    "src/job_search_helper/successfactors.py": {
+      "before": "f466eb957ab355d3d38d6e1eb70e381d2020a71eee9e32c88ba89294b6d6b23a",
+      "candidate": "fa4ec61f0efbdc114413ae98146a1db6c75e667ee4ff42beef93fc593bea9b7b"
+    },
+    "tests/dashboard/test_repair_queue.py": {
+      "before": "07f04ea98e7e946574feec1c37bc9b3e6fa59b537798de0076aef22c1790d4e4",
+      "candidate": "932ffba313c2866d9af65cae036262bafbee271158987c055f143d9d65a85789"
+    },
+    "tests/test_partial_wrapper_evidence.py": {
+      "before": null,
+      "candidate": "005aacba6bfc63f8836492b63ad01055acb95cdfcb4fbfa2939cba86c34e8fb6"
+    },
+    "tests/test_partial_wrapper_intake.py": {
+      "before": null,
+      "candidate": "9c21568cc1581e8dad4f805959fc04c60f92d7b4d5ba9c22d6f0a12c3693df47"
+    }
+  }
+}
