@@ -1,0 +1,38 @@
+{
+  "dev/wrapper-coder/tools/coordinator.py": {
+    "after_sha256": "b947eea1838874b1737e10f9c1e1e2b6e8a35c5602d890fe2ad787d24dd4ac7f",
+    "before_sha256": "55bc72d7a2248a87d0c0350972b7cb49830c59f48f5ae14e59df35f1503a044c"
+  },
+  "dev/wrapper-coder/tools/coordinator_store.py": {
+    "after_sha256": "a7317881eeb959f0ce8f47d8549b589223b4a49cac60119d9ade8b6ab80e7238",
+    "before_sha256": "9d2de661130f3e451274d6ebdff33ffb01159e82ab029fed4d49e791321eaee0"
+  },
+  "dev/wrapper-coder/tools/host_server.py": {
+    "after_sha256": "086d9217e8e8902c92245aa8db9d7aea4b0461e3f8b846038b043dc44b0b0963",
+    "before_sha256": "c8db818878ebd6f96fb0f2b506aeb3dc4acdd48974af51dcaacdf09ccc2cce0f"
+  },
+  "dev/wrapper-coder/tools/iteris_reviewed_correction.py": {
+    "after_sha256": "3dd923930843fe9bc0d1d6b4c805b6d4b1a3b4e1015b68de89eecf6161e405bb",
+    "before_sha256": null
+  },
+  "dev/wrapper-coder/tools/reviewed-ordinary-cases/iteris/test_iteris_wrapper.py": {
+    "after_sha256": "b1d280f501561ae1249ef4b69068b9f7d1023e8ff07b27aaaaed317f6c97236e",
+    "before_sha256": null
+  },
+  "dev/wrapper-coder/tools/reviewed-ordinary-cases/iteris/wrapper.py": {
+    "after_sha256": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67",
+    "before_sha256": null
+  },
+  "dev/wrapper-coder/tools/sheet_wrapper_baseline.py": {
+    "after_sha256": "4be27d9a889242d65d7f4d3d58ccf075e0a1f757e06c5020084853b91818a6c7",
+    "before_sha256": "62e2ffe57bd1b7b72283f961ba6e8681744085cb54e3bc11abaabe2c39cf5915"
+  },
+  "dev/wrapper-coder/tools/sheet_wrapper_candidate.py": {
+    "after_sha256": "169a04474cee4676a912c57b82c7602d0a92777ab1561093e94818ea30df5af8",
+    "before_sha256": "8dbacde6564aa4575c8b717d335a423aca087405354227c6c7da0fa87c5d1555"
+  },
+  "dev/wrapper-coder/tools/sheet_wrapper_pickup.py": {
+    "after_sha256": "785d9d930d9592287afed14ac46c895d250f68718b65776e8a757a5515257e10",
+    "before_sha256": "894a1d0e8d586800a4121ef073bf40f59b98cfe9308abc37e8cd68306277fb51"
+  }
+}

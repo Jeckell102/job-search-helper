@@ -1,0 +1,37 @@
+...............................................................FFFFFFFFF [ 66%]
+..FFFFFFFFFFFFFFFFF...F...F.F.F.F.FF.                                    [100%]
+=========================== short test summary info ============================
+FAILED tests/test_company_repair_host_adapter.py::test_existing_native_reader_and_registry_project_exact_row_but_hold_no_atomic_endpoint
+FAILED tests/test_company_repair_host_adapter.py::test_existing_native_registered_task_and_unresolved_inference_always_visible
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls0]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls1]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls2]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls3]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls4]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls5]
+FAILED tests/test_company_repair_host_adapter.py::test_native_controls_preserved_no_new_owner[controls6]
+FAILED tests/test_company_repair_host_adapter.py::test_prospective_paused_selected_owner_receives_exact_packet_and_native_assignment
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta0]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta1]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta2]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta3]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta4]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta5]
+FAILED tests/test_company_repair_host_adapter.py::test_native_assignment_whitelist_cannot_expand_or_change_scope[delta6]
+FAILED tests/test_company_repair_host_adapter.py::test_fixture_digest_mismatch_never_calls_selected_owner[ownership]
+FAILED tests/test_company_repair_host_adapter.py::test_fixture_digest_mismatch_never_calls_selected_owner[employer_scope]
+FAILED tests/test_company_repair_host_adapter.py::test_fixture_digest_mismatch_never_calls_selected_owner[failing_fixture]
+FAILED tests/test_company_repair_host_adapter.py::test_unreviewed_raw_pickup_is_not_selected_owner_capability
+FAILED tests/test_company_repair_host_adapter.py::test_unbound_transport_success_receipt_never_confirms_native_registration
+FAILED tests/test_company_repair_host_adapter.py::test_exact_operation_readback_and_native_paused_registry_both_required[intent]
+FAILED tests/test_company_repair_host_adapter.py::test_exact_operation_readback_and_native_paused_registry_both_required[readback]
+FAILED tests/test_company_repair_host_adapter.py::test_exact_operation_readback_and_native_paused_registry_both_required[native_registry]
+FAILED tests/test_company_repair_host_adapter.py::test_exact_operation_readback_and_native_paused_registry_both_required[running]
+FAILED tests/test_company_repair_host_adapter.py::test_every_native_lineage_key_is_checked_before_owner_projection[primary_then_dangling_successor-legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_every_native_lineage_key_is_checked_before_owner_projection[conflicting_successor_predecessor-legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_every_native_lineage_key_is_checked_before_owner_projection[primary_then_attempt_gap-legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_every_native_lineage_key_is_checked_before_owner_projection[malformed_attempt_key-legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_every_native_lineage_key_is_checked_before_owner_projection[dangling_later_attempt-legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_valid_primary_and_successor_are_not_false_absence[legacy]
+FAILED tests/test_company_repair_host_adapter.py::test_valid_primary_and_successor_are_not_false_absence[ordinary]
+33 failed, 76 passed in 4.85s

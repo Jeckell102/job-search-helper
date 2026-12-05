@@ -1,0 +1,10 @@
+{
+  "src/job_search_helper/ats.py": {
+    "after_sha256": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+    "before_sha256": "3b63e5f94f3a5e1f88b7cd6c00d7fcfb2d1c03b04434aac7fc0659d8af00f777"
+  },
+  "src/job_search_helper/company_comp_0843.py": {
+    "after_sha256": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67",
+    "before_sha256": null
+  }
+}

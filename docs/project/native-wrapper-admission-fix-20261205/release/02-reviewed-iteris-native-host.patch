@@ -1,0 +1,555 @@
+--- a/dev/wrapper-coder/tools/coordinator.py
++++ b/dev/wrapper-coder/tools/coordinator.py
+@@ -500,6 +500,11 @@
+ 
+     def command(self, data):
+         action = data.get('action')
++        if action == 'sheet-iteris-reviewed-correction':
++            if set(data) != {'action','task_id'}:
++                raise ValueError('Select the exact rejected Iteris task.')
++            from iteris_reviewed_correction import prepare
++            return prepare(self, data['task_id'])
+         if action == 'sheet-validation-proof':
+             if set(data) != {'action', 'task_id'}:
+                 raise ValueError('Select precisely one wrapper task for the proof scan.')
+@@ -1042,7 +1047,7 @@
+                 reason='Current source passed both editable and immutable offline tests. Live validation and delivery remain.')
+         elif drift:
+             self.store.publish_result(task_id, state, status='PAUSED_FILES_CHANGED', reason=drift)
+-        elif (ordinary and diff_valid and diff.get('source_manifest_sha256') == manifest_digest(verification_inputs[0])
++        elif (ordinary and not latest.get('iteris_reviewed_correction') and diff_valid and diff.get('source_manifest_sha256') == manifest_digest(verification_inputs[0])
+               and self.return_sheet_test_failure(
+                   state, latest, test_receipt, acceptance_receipt, diff_receipt,
+                   changed_source=changed, candidate_manifest=verification_inputs[0])):
+@@ -1161,6 +1166,9 @@
+         if state.get('ordinary_wrapper_successor_approval') and state['phase'] in ('inspect', 'implement'):
+             from supermicro_reviewed_pair import run as reviewed_pair_run
+             reviewed_pair_run(self, state)
++        elif state.get('iteris_reviewed_correction') and state['phase'] in ('inspect','implement'):
++            from iteris_reviewed_correction import run as correction_run
++            correction_run(self,state)
+         elif state.get('starship_reviewed_route') and state['phase'] in ('inspect', 'implement'):
+             from starship_reviewed_route import run as reviewed_route_run
+             reviewed_route_run(self,state)
+--- a/dev/wrapper-coder/tools/coordinator_store.py
++++ b/dev/wrapper-coder/tools/coordinator_store.py
+@@ -1443,7 +1443,9 @@
+             if state.get('sheet_wrapper_request'):
+                 from sheet_wrapper_pickup import AUTOMATIC_START, automatic_start_allowed, enabled
+                 request = AUTOMATIC_START.get()
+-                if not enabled(db) or (request is not None and not automatic_start_allowed(db, state, request)):
++                from iteris_reviewed_correction import selected_activation
++                if not (pilot and selected_activation(db, state)) and (
++                        not enabled(db) or (request is not None and not automatic_start_allowed(db, state, request))):
+                     raise ValueError('Sheet wrapper pickup paused or this request has already been handled.')
+             self._require_current_identity(db, state)
+             self._require_current_repair_revision(state)
+@@ -1844,7 +1846,7 @@
+                 raise ValueError('Continuation parent is immutable.')
+             validate_bound_identity(state)
+             protected = {'integration', 'integration_identity', 'integration_identity_digest', 'worker_assignment', 'worker_assignment_digest', 'identity_binding_digest', 'evidence_requirements_digest', 'edit_scope', 'acceptance_bundle', 'acceptance_baseline_manifest', 'assignment_baseline', 'evidence_epoch', 'objective', 'tests', 'campaign_manifest_digest', 'campaign_id', 'campaign_company_id', 'retry_of', 'held_repair_key', 'repair_provenance', 'continuation_authorization_id', 'sheet_wrapper_request'}
+-            protected.update({'staged_pipeline', 'ordinary_wrapper_successor_approval','starship_reviewed_route'})
++            protected.update({'staged_pipeline', 'ordinary_wrapper_successor_approval','starship_reviewed_route','iteris_reviewed_correction'})
+             if any(key in fields and fields[key] != state.get(key) for key in protected):
+                 raise ValueError('Immutable assignment identity cannot be changed.')
+             if state.get('staged_pipeline') and 'manifest' in fields and fields['manifest'] != state.get('manifest'):
+--- a/dev/wrapper-coder/tools/host_server.py
++++ b/dev/wrapper-coder/tools/host_server.py
+@@ -433,13 +433,17 @@
+             raise ValueError('The admitted wrapper source scope is invalid.')
+         if any(not (repo / path).is_file() for path in changed):
+             raise ValueError('The admitted wrapper source bytes are missing.')
++        verified_edits = []
++        if task_now.get('iteris_reviewed_correction'):
++            from iteris_reviewed_correction import verify_terminal
++            verified_edits = verify_terminal(coordinator.store,task_now,repo,before,after,changed)
+         candidate = {
+             'task_id': admitted_task_id, 'request': request,
+             'before': {path: before.get(path) for path in changed},
+             'after': {path: after[path] for path in changed},
+             'source_bytes': {path: (repo / path).read_bytes() for path in changed},
+             'verification': {
+-                'model_edits': [],
++                'model_edits': verified_edits,
+                 'receipt_ids': [r['id'] for r in coordinator.store.receipts(admitted_task_id)[-3:]],
+                 'manifest_sha256': manifest_digest(after),
+                 'baseline_sha256': (task_now.get('assignment_baseline') or {}).get('digest'),
+--- /dev/null
++++ b/dev/wrapper-coder/tools/iteris_reviewed_correction.py
+@@ -0,0 +1,247 @@
++"""One reviewed operator correction; native task, immutable tests, no model."""
++from contextvars import ContextVar
++from hashlib import sha256
++import json
++from pathlib import Path
++import sqlite3
++
++import coding_tools as code
++from coordinator_acceptance import digest, validate_scope
++from coordinator_baseline import files
++from coordinator_identity import validate_bound_identity, worker_assignment
++from coordinator_store import task_state_digest
++from coordinator_workspace import BATCH_SOURCE_OVERRIDE, workspace
++from job_search_helper import ordinary_wrapper_attempts as attempts
++from job_search_helper.company_repair_escalation import SCHEMA, _digest
++
++FLAG='iteris_reviewed_correction'
++PREDECESSOR='WRAP-9ab8406c30'
++PARSER='src/job_search_helper/ats.py'
++PROVIDER='src/job_search_helper/company_comp_0843.py'
++TEST='tests/test_iteris_wrapper.py'
++BEFORE='3b63e5f94f3a5e1f88b7cd6c00d7fcfb2d1c03b04434aac7fc0659d8af00f777'
++AFTER='d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963'
++PROVIDER_SHA='8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67'
++TEST_SHA='b1d280f501561ae1249ef4b69068b9f7d1023e8ff07b27aaaaed317f6c97236e'
++OLD="if company_id == 'COMP-0843' and company == 'Iteris' and careers_url == 'https://www.iteris.com/careers' and ats == 'official careers':"
++NEW=OLD.replace('official careers','Official careers page')
++BASE=Path(__file__).resolve().parent/'reviewed-ordinary-cases/iteris'
++SELECTED=ContextVar('iteris_reviewed_correction_selection',default=None)
++
++def require(value,message):
++    if not value: raise ValueError(message)
++
++def payloads():
++    provider=(BASE/'wrapper.py').read_bytes()
++    test=(BASE/'test_iteris_wrapper.py').read_bytes()
++    require(sha256(provider).hexdigest()==PROVIDER_SHA and sha256(test).hexdigest()==TEST_SHA,
++            'Reviewed Iteris correction or fixture changed.')
++    return [
++        ('code_edit',{'path':PARSER,'sha256':BEFORE,'old':OLD,'new':NEW},AFTER),
++        ('code_create',{'path':PROVIDER,'content':provider.decode()},PROVIDER_SHA),
++    ]
++
++def binding(request):
++    return {'schema':'iteris-reviewed-offline-correction-v1','predecessor':PREDECESSOR,
++            'request_sha256':digest(request),'before':BEFORE,'after':AFTER,
++            'provider_sha256':PROVIDER_SHA,'test_sha256':TEST_SHA}
++
++def idle(db):
++    from sheet_wrapper_pickup import enabled,validation_proof
++    flags=dict(db.execute("SELECT key,value FROM settings WHERE key IN "
++                         "('queue_enabled','campaign_enabled','autopilot_enabled','pilot_task')"))
++    return (not enabled(db) and validation_proof(db) is None
++            and not any(json.loads(v) for v in flags.values())
++            and not db.execute("SELECT 1 FROM tasks WHERE json_extract(state,'$.status') IN ('RUNNING','QUEUED','PAUSING') LIMIT 1").fetchone()
++            and not db.execute("SELECT 1 FROM inference_receipts WHERE status IN ('DISPATCHING','UNCERTAIN') LIMIT 1").fetchone()
++            and not db.execute("SELECT 1 FROM receipts WHERE result IS NULL LIMIT 1").fetchone())
++
++def selected_activation(db,state):
++    from sheet_wrapper_pickup import registered
++    request=state.get('sheet_wrapper_request')
++    return (SELECTED.get()==state.get('id') and isinstance(request,dict)
++            and state.get(FLAG)==binding(request)
++            and state.get('status')=='PAUSED' and state.get('activated_at') is None
++            and idle(db) and registered(db,request)==state)
++
++def prepare(coordinator,task_id):
++    from sheet_wrapper_pickup import integration, registered
++    from sheet_wrapper_rows import read_engineering_requests
++    from sheet_wrapper_baseline import sheet_wrapper_source
++    from job_search_helper.installed_wrapper_validation import candidate_execution_witness
++    from job_search_helper import cli
++    store=coordinator.store; project=cli.PROJECT_ROOT
++    require(task_id==PREDECESSOR,'Only the reviewed Iteris predecessor is eligible.')
++    payloads()
++    with coordinator.control_lock:
++        original=store.get(task_id)
++        request=(original or {}).get('sheet_wrapper_request')
++        require(isinstance(request,dict) and request.get('company_id')=='COMP-0843'
++                and original.get('status')=='AWAITING_LIVE_VALIDATION'
++                and original.get('stop_requested') is False and original.get('phase')=='verify',
++                'The reviewed Iteris predecessor changed.')
++        rows=read_engineering_requests([request])
++        require(len(rows)==1,'The exact Iteris marker is no longer current.')
++        row=rows[0]
++        identity=integration(row)
++        require((identity['company_id'],identity['company'],identity['configured_url'])==(
++            'COMP-0843','Iteris','https://www.iteris.com/careers')
++            and TEST in identity['tests'],'Iteris identity or frozen test changed.')
++        store._require_current_repair_revision(original)
++        before=original['assignment_baseline']['manifest'];after=original['manifest']
++        old_repo=store.base/task_id/'repo'
++        require(files(old_repo)==after and before.get(PARSER)==BEFORE
++                and set(p for p in set(before)|set(after) if before.get(p)!=after.get(p))=={PARSER},
++                'Rejected candidate bytes changed.')
++        receipts=store.receipts(task_id)[-3:]
++        require([r['name'] for r in receipts]==['code_test','acceptance_test','code_diff']
++                and all(r['result'] and r['result'].get('ok') for r in receipts),
++                'Original native verification receipt trio changed.')
++        try:
++            candidate_execution_witness(project,{'source_bytes':{PARSER:(old_repo/PARSER).read_bytes()}})
++        except ValueError as exc:
++            require(str(exc)=='Tested wrapper references a missing provider module: '+PROVIDER,
++                    'Different candidate defect; retain prior state.')
++            rejection=str(exc)
++        else:
++            raise ValueError('The original candidate is no longer missing its provider; do not supersede.')
++        with sheet_wrapper_source(project,store.base,tests=identity['tests'],
++                reviewed_inputs={TEST:(BASE/'test_iteris_wrapper.py',TEST_SHA)}) as snapshot:
++            token=BATCH_SOURCE_OVERRIDE.set(snapshot)
++            code_token=code.WORKSPACE.set(snapshot)
++            try:
++                spec=coordinator.assignment({'mode':'develop','max_sessions':1,'integration':identity,
++                                             'objective':worker_assignment(identity)})
++                state=store.new_state(**spec)
++                scope=sorted([PARSER,PROVIDER])
++                state.update(isolated_workspace=True,status='PAUSED',reason='Reviewed Iteris correction prepared.',
++                    edit_scope={'paths':scope,'version':1,'digest':digest(scope),'history':[]},
++                    sheet_wrapper_request=request,ordinary_wrapper_predecessor=task_id,
++                    ordinary_failure_evidence=original.get('ordinary_failure_evidence'),**{FLAG:binding(request)})
++                base=state['assignment_baseline']['manifest']
++                require(base.get(PARSER)==BEFORE and PROVIDER not in base and base.get(TEST)==TEST_SHA,
++                        'Reviewed native source preimage changed.')
++                with workspace(store,state,create=True): pass
++                with store.connect() as db:
++                    db.execute('BEGIN IMMEDIATE')
++                    require(idle(db) and not coordinator.stop.is_set()
++                            and registered(db,request)==original and not attempts.unsettled(db,task_id),
++                            'The selected owner or idle controls changed.')
++                    lineage,key=attempts._lineage(db,request)
++                    require(lineage and lineage[-1]==original,'Iteris registry lineage changed.')
++                    # A prior scoped intent may be uncertain even without a native admission row.
++                    operation=_digest({'schema':SCHEMA,'validation_candidate':task_id,'lineage':[
++                        request['company_id'],request['source_revision'],request['failure_fingerprint']]})
++                    ledger=store.base/'company-repair-intents.sqlite3'
++                    if ledger.exists():
++                        from contextlib import closing
++                        with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro',uri=True)) as intents:
++                            require(not intents.execute('SELECT 1 FROM intents WHERE operation_id=?',(operation,)).fetchone(),
++                                    'Rejected candidate already owns an admission intent.')
++                    require(not db.execute("SELECT 1 FROM company_repair_admissions WHERE json_extract(host_receipt,'$.task_id')=?",(task_id,)).fetchone(),
++                            'Rejected candidate already has admission evidence.')
++                    state['ordinary_wrapper_attempt']=len(lineage)+1
++                    store._require_current_repair_revision(state)
++                    rejected=dict(original,status='PAUSED_TEST_FAILURE',
++                                  reason='Reviewed offline candidate invalid: missing provider module.',
++                                  offline_rejection={'original_state_sha256':task_state_digest(original),
++                                                     'verification_receipts':[r['id'] for r in receipts],
++                                                     'reason':rejection,'successor':state['id']})
++                    db.execute('UPDATE tasks SET state=? WHERE id=?',(json.dumps(rejected),task_id))
++                    db.execute('INSERT INTO tasks VALUES (?,?)',(state['id'],json.dumps(state)))
++                    db.execute('INSERT INTO settings VALUES (?,?)',(key,json.dumps(state['id'])))
++                    store._bump_control_generation(db)
++                selection=SELECTED.set(state['id'])
++                try:
++                    result=coordinator.command({'action':'pilot-start','id':state['id']})
++                finally:
++                    SELECTED.reset(selection)
++                return {'ok':True,'task_id':state['id'],'predecessor':task_id,'status':result['state']['status']}
++            finally:
++                code.WORKSPACE.reset(code_token)
++                BATCH_SOURCE_OVERRIDE.reset(token)
++
++def authority(store,state):
++    request=state.get('sheet_wrapper_request')
++    require(isinstance(request,dict) and state.get(FLAG)==binding(request)
++            and state.get('ordinary_wrapper_predecessor')==PREDECESSOR
++            and state.get('isolated_workspace') is True and not state.get('campaign_id')
++            and not state.get('stop_requested')
++            and not state.get('inference_session_open') and not store.inference_receipts(state['id']),
++            'Reviewed Iteris owner binding changed.')
++    validate_bound_identity(state)
++    require(set(validate_scope(state)['paths'])=={PARSER,PROVIDER},'Iteris source scope changed.')
++    store._require_current_repair_revision(state)
++
++def expected_prefix(store,state,receipts):
++    authority(store,state)
++    edits=[r for r in receipts if r['name'] in ('code_edit','code_create')]
++    plan=payloads()
++    require(len(edits)<=len(plan),'Unexpected reviewed edit receipts.')
++    current=dict(state['assignment_baseline']['manifest'])
++    for receipt,(name,args,after) in zip(edits,plan):
++        result=receipt.get('result') or {}
++        require(receipt['name']==name and receipt['phase']=='implement' and receipt['arguments']==args
++                and result.get('ok') is True and (result.get('result') or {}).get('sha256')==after,
++                'Reviewed native edit receipt changed.')
++        current[args['path']]=after
++    return current,edits
++
++def run(worker,state):
++    store=worker.store
++    try:
++        current,edits=expected_prefix(store,state,store.receipts(state['id']))
++        require(current==state['manifest']==files(code.root()),'Reviewed workspace drift.')
++        if state['phase']=='inspect':
++            require(not edits,'Unexpected prior edits.')
++            return store.publish_result(state['id'],state,status='QUEUED',phase='implement',reason='Apply exact reviewed Iteris correction.')
++        for name,args,_ in payloads()[len(edits):]:
++            if worker.paused(state['id']): return
++            result=worker.execute(store.result_snapshot(state['id']),name,args,{name})
++            require(result.get('ok') is True,'Reviewed native edit denied.')
++        current,edits=expected_prefix(store,store.get(state['id']),store.receipts(state['id']))
++        require(current==files(code.root())==store.get(state['id'])['manifest'] and len(edits)==2,
++                'Reviewed correction bytes changed.')
++        return store.publish_result(state['id'],store.result_snapshot(state['id']),status='QUEUED',phase='verify',
++                                    reason='Run exact native immutable Iteris tests.')
++    except (ValueError,KeyError,TypeError,OSError) as exc:
++        return store.publish_result(state['id'],store.result_snapshot(state['id']),status='PAUSED_RECOVERY',reason='Reviewed Iteris correction held: '+str(exc)[:180])
++
++def verify_chain(store,state,receipts,before,after,changed):
++    current,edits=expected_prefix(store,state,store.receipts(state['id']))
++    require(len(edits)==2 and set(changed)=={PARSER,PROVIDER} and current==after
++            and before==state['assignment_baseline']['manifest']
++            and [r for r in receipts if r['name'] in ('code_edit','code_create')]==edits,
++            'Reviewed Iteris provenance differs from frozen receipts.')
++    return [{'tool_receipt_id':r['id'],'arguments_sha256':r['signature'],'host_owned_reviewed_route':FLAG} for r in edits]
++
++
++
++def verify_terminal(store,state,repo,before,after,changed):
++    import coordinator_acceptance as acceptance
++    from coordinator_evidence import manifest_digest
++    from sheet_wrapper_feedback import test_diagnostic
++    bundle=acceptance.validate_bundle(store,state)
++    scope=acceptance.validate_scope(state)
++    require(files(repo)==after and acceptance.files(repo)==bundle['manifest'],
++            'Reviewed Iteris source or immutable test bytes changed.')
++    receipts=store.receipts(state['id'])
++    observations=receipts[-3:]
++    require([(r['phase'],r['name']) for r in observations]==[
++        ('verify','code_test'),('verify','acceptance_test'),('verify','code_diff')],
++        'Reviewed Iteris terminal offline receipts missing.')
++    tested,frozen,diff=observations
++    proof=(frozen['result'] or {}).get('result',{})
++    current=manifest_digest(after)
++    require(tested['arguments']=={'paths':' '.join(state['tests'])}
++        and all((test_diagnostic(r,state['tests']) or {}).get('exit_code')==0 for r in observations[:2])
++        and tested['result'].get('source_unchanged_during_test') is True
++        and tested['result'].get('source_manifest_sha256')==current
++        and proof.get('source_manifest_digest')==acceptance.digest(acceptance.files(repo,('src',),False))
++        and proof.get('acceptance_bundle_digest')==bundle['digest']
++        and (proof.get('edit_scope_version'),proof.get('edit_scope_digest'))==(scope['version'],scope['digest'])
++        and diff['result'].get('ok') is True
++        and diff['result'].get('source_unchanged_during_diff') is True
++        and diff['result'].get('source_manifest_sha256')==current,
++        'Reviewed Iteris terminal offline evidence does not match candidate bytes.')
++    return verify_chain(store,state,receipts[:-3],before,after,changed)
+--- /dev/null
++++ b/dev/wrapper-coder/tools/reviewed-ordinary-cases/iteris/test_iteris_wrapper.py
+@@ -0,0 +1,93 @@
++"""Isolated routing fixture; all public responses/browser results are synthetic."""
++import socket
++from pathlib import Path
++
++import pytest
++from job_search_helper import ats
++from job_search_helper import company_comp_0843 as provider
++
++SOURCE = provider.SOURCE
++PRIMARY = provider.PRIMARY
++SECONDARY = provider.SECONDARY
++
++
++@pytest.fixture(autouse=True)
++def no_network(monkeypatch):
++    assert Path(ats.__file__).resolve().parent == Path(provider.__file__).resolve().parent
++    assert Path(ats.__file__).resolve().parent == Path.cwd().resolve() / 'src/job_search_helper'
++    def fail(*args, **kwargs):
++        raise AssertionError('Offline fixture unexpectedly attempted a network call')
++    monkeypatch.setattr(socket, 'socket', fail)
++    monkeypatch.setattr(socket, 'getaddrinfo', fail)
++
++
++class FixtureTransport:
++    def __init__(self, body, status=200):
++        self.body, self.status = body, status
++        self.calls = []
++
++    def get(self, url):
++        self.calls.append(url)
++        assert url == SOURCE
++        return ats.HTTPResponse(self.status, self.body.encode(), {'content-type': 'text/html'})
++
++
++def dispatch(transport):
++    return ats.fetch_inventory('Official careers page', SOURCE, 'COMP-0843', 'Iteris',
++                               discovery_transport=transport)
++
++
++def test_official_links_select_one_portal_and_preserve_partial_jobs(monkeypatch):
++    html = (f'<a href="{SECONDARY}">Open Positions</a>'
++            f'<a href="{PRIMARY}">View Our Open Roles Here</a>'
++            f'<a href="{PRIMARY}">View Positions</a>')
++    transport = FixtureTransport(html)
++    calls = []
++    detail = PRIMARY + '/Posting/View/123'
++    job = {'company_id': 'COMP-0843', 'company': 'Iteris', 'url': detail,
++           'posting_id': '123', 'title': 'Fixture Eng', 'description': 'A fixture description.'}
++    def browser(ats_label, portal, company_id, company, **kwargs):
++        calls.append((ats_label, portal, company_id, company, kwargs))
++        return ats.Inventory('partial', [job], 'Browser retained one verified detail.', PRIMARY, 'Dayforce')
++    monkeypatch.setattr(provider, 'fetch_browser_inventory', browser)
++    result = dispatch(transport)
++    assert transport.calls == [SOURCE]
++    assert calls == [('Dayforce', PRIMARY, 'COMP-0843', 'Iteris', {'timeout_ms': 15000})]
++    assert result.jobs == [job]
++    assert result.status == 'partial' and result.browser_discovery_incomplete
++    assert not result.browser_fallback_allowed
++
++
++@pytest.mark.parametrize('body,status', [
++    ('<html>No published portal</html>', 200),
++    (f'<a href="{PRIMARY}">Open Roles</a><a href="{PRIMARY.replace("iteris","different")}">Jobs</a>', 200),
++    (f'<a href="{PRIMARY}">Open Roles</a>', 403),
++    (f'<a href="{PRIMARY}">Open Roles</a>', 429),
++])
++def test_missing_ambiguous_or_denied_route_holds_without_browser(monkeypatch, body, status):
++    def unexpected(*args, **kwargs):
++        pytest.fail('Disallowed route must not invoke browser')
++    monkeypatch.setattr(provider, 'fetch_browser_inventory', unexpected)
++    result = dispatch(FixtureTransport(body, status))
++    assert not result.jobs and result.status != 'complete'
++    assert not result.browser_fallback_allowed
++
++
++def test_foreign_tenant_output_not_published(monkeypatch):
++    html = f'<a href="{PRIMARY}">View Positions</a>'
++    job = {'company_id': 'COMP-0843', 'company': 'Iteris',
++           'url': PRIMARY.replace('iteris', 'other') + '/Posting/View/22'}
++    monkeypatch.setattr(provider, 'fetch_browser_inventory',
++                        lambda *a, **kw: ats.Inventory('partial', [job], '', PRIMARY, 'Dayforce'))
++    result = dispatch(FixtureTransport(html))
++    assert result.status == 'partial' and result.jobs == []
++    assert 'tenant boundary' in result.reason
++
++
++def test_empty_browser_result_never_infers_closure(monkeypatch):
++    html = f'<a href="{PRIMARY}">View Positions</a>'
++    monkeypatch.setattr(provider, 'fetch_browser_inventory',
++                        lambda *a, **kw: ats.Inventory('complete', [], '', PRIMARY, 'Dayforce'))
++    result = dispatch(FixtureTransport(html))
++    assert result.status == 'partial' and result.verified_zero is None
++    assert result.browser_discovery_incomplete
+--- /dev/null
++++ b/dev/wrapper-coder/tools/reviewed-ordinary-cases/iteris/wrapper.py
+@@ -0,0 +1,87 @@
++"""Iteris's direct, employer-bound public Dayforce browser route.
++
++The official careers source published two links to the same tenant. Only
++these exact portals are eligible. The existing browser collector does not
++establish complete Dayforce listing membership, so retain confirmed partial
++positives only; never infer closure from this route.
++"""
++from urllib.parse import urljoin, urlsplit
++
++from .ats import FetchError, HTTPResponse, Inventory, _challenge
++from .discovery import CareersTransport, MAX_HTML_BYTES, _BoardLinks, public_careers_url
++from .browser_scraper import fetch_browser_inventory
++
++SOURCE = 'https://www.iteris.com/careers'
++PRIMARY = 'https://usr58.dayforcehcm.com/CandidatePortal/en-US/iteris'
++SECONDARY = 'https://us241.dayforcehcm.com/CandidatePortal/en-US/iteris'
++PORTALS = (PRIMARY, SECONDARY)
++ATS = 'Dayforce'
++
++
++def _hold(reason, status='partial'):
++    return Inventory(status, reason=reason, source_url=SOURCE, ats=ATS,
++                     browser_fallback_allowed=False, browser_discovery_incomplete=True)
++
++
++def _tenant_detail(url, portal):
++    try:
++        parsed = urlsplit(public_careers_url(url))
++        return (
++            parsed.hostname == urlsplit(portal).hostname
++            and parsed.path.casefold().startswith(urlsplit(portal).path.casefold() + '/')
++            and not parsed.fragment
++        )
++    except (FetchError, ValueError, TypeError):
++        return False
++
++
++def fetch_iteris(careers_url, company_id, company, transport=None):
++    """Confirm an official tenant link, then collect within one portal."""
++    if (careers_url, company_id, company) != (SOURCE, 'COMP-0843', 'Iteris'):
++        return _hold('Iteris source or employer identity changed.', 'unsupported')
++    try:
++        client = transport or CareersTransport(deny_before_body=True)
++        response = client.get(SOURCE)
++        if not isinstance(response, HTTPResponse):
++            return _hold('Invalid public careers response.', 'failed')
++        if _challenge(response, expect_html=True) or response.status in (401, 403, 429):
++            return _hold('Official careers page denied access; no alternate route attempted.', 'blocked')
++        if response.status != 200 or len(response.body) > MAX_HTML_BYTES:
++            return _hold('Official careers page unavailable or exceeded its bounded read.')
++        headers = {k.lower(): v for k, v in response.headers.items()}
++        if headers.get('content-type', '').split(';', 1)[0].lower().strip() not in ('text/html', 'application/xhtml+xml'):
++            return _hold('Official careers page did not return HTML.')
++        parser = _BoardLinks(SOURCE)
++        parser.feed(response.body.decode('utf-8', 'replace'))
++        parser.close()
++        allowed = set()
++        for anchor in parser.cta_links:
++            target = urljoin(parser.base_url, anchor['href'])
++            parsed = urlsplit(target)
++            if not (parsed.hostname or '').casefold().endswith('.dayforcehcm.com'):
++                continue
++            if target.rstrip('/') not in PORTALS:
++                return _hold('Official careers page contains an unrecognized Dayforce tenant link.')
++            allowed.add(target.rstrip('/'))
++        if not allowed:
++            return _hold('No retained Iteris Dayforce portal is currently linked.')
++        # Main-body Open Roles link is preferred over the navigation link;
++        # both were published by the same employer and bind the same tenant.
++        portal = next(p for p in PORTALS if p in allowed)
++        result = fetch_browser_inventory(ATS, portal, company_id, company, timeout_ms=15000)
++        if result.source_url.rstrip('/') != portal or any(
++            job.get('company_id') != company_id or job.get('company') != company
++            or not _tenant_detail(job.get('url'), portal)
++            for job in result.jobs
++        ) or any(not _tenant_detail(url, portal) for url in result.browser_pending_urls):
++            return _hold('Browser result exceeded the official Iteris tenant boundary.')
++        # The generic browser collector cannot prove whole-tenant membership.
++        # A positive result retains descriptions, but never implies closure.
++        status = result.status if result.status in ('blocked', 'failed', 'unsupported') and not result.jobs else 'partial'
++        return Inventory(status, jobs=result.jobs, reason=result.reason, source_url=portal, ats=ATS,
++                         browser_pending_urls=result.browser_pending_urls, browser_discovery_incomplete=True,
++                         browser_fallback_allowed=False)
++    except FetchError as exc:
++        return _hold(exc.reason, exc.status)
++    except (OSError, ValueError, TypeError):
++        return _hold('Iteris public portal could not be validated; no alternate route attempted.')
+--- a/dev/wrapper-coder/tools/sheet_wrapper_baseline.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_baseline.py
+@@ -38,6 +38,8 @@
+         inputs['tests/test_congatec_ordinary.py'] = Path(__file__).with_name('sheet_congatec_regression.py')
+     if 'tests/test_krones_ordinary.py' in tests:
+         inputs['tests/test_krones_ordinary.py'] = Path(__file__).with_name('sheet_krones_regression.py')
++    if 'tests/test_iteris_wrapper.py' in tests:
++        inputs['tests/test_iteris_wrapper.py'] = Path(__file__).with_name('reviewed-ordinary-cases') / 'iteris/test_iteris_wrapper.py'
+     if 'tests/test_vicor_ordinary.py' in tests:
+         inputs['tests/test_vicor_ordinary.py'] = Path(__file__).with_name('sheet_vicor_regression.py')
+     for stem in ('ashby', 'carbon_ashby', 'greenhouse', 'lever', 'scout_ashby'):
+--- a/dev/wrapper-coder/tools/sheet_wrapper_candidate.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_candidate.py
+@@ -14,6 +14,9 @@
+ def _edit_chain(store, state, receipts, before, after, changed):
+     if state.get('ordinary_wrapper_successor_approval'):
+         from supermicro_reviewed_pair import verify_chain
++        return verify_chain(store,state,receipts,before,after,changed)
++    if state.get('iteris_reviewed_correction'):
++        from iteris_reviewed_correction import verify_chain
+         return verify_chain(store,state,receipts,before,after,changed)
+     if state.get('starship_reviewed_route'):
+         from starship_reviewed_route import verify_chain
+--- a/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
+@@ -530,6 +530,7 @@
+     if not isinstance(task_id, str) or not re.fullmatch(r'WRAP-[a-f0-9]{10}', task_id):
+         raise ValueError('A specific offline-ready task ID is required.')
+     store = coordinator.store
++    release_finished_slot(store)
+     with coordinator.control_lock, store.connect() as db:
+         db.execute('BEGIN IMMEDIATE')
+         if enabled(db) or coordinator.stop.is_set():
+@@ -764,6 +765,9 @@
+ def integration(row):
+     tests = ['tests/test_ats.py']
+     targets = ['src/job_search_helper/ats.py']
++    if (row['company_id'],row['company'],row['official_careers_url'],row['ats_source'].strip().casefold()) == (
++            'COMP-0843','Iteris','https://www.iteris.com/careers','official careers page'):
++        tests.append('tests/test_iteris_wrapper.py')
+     known = KNOWN_OBSERVATIONS.get(row['evidence_code'])
+     module = known[0] if known else MODULES.get(row['ats_source'].strip().casefold())
+     if module:

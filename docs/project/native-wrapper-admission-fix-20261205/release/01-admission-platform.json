@@ -1,0 +1,54 @@
+{
+  "dev/wrapper-coder/tools/coordinator.py": {
+    "after_sha256": "55bc72d7a2248a87d0c0350972b7cb49830c59f48f5ae14e59df35f1503a044c",
+    "before_sha256": "2abbd9117c9abce585f459ee8c1fd87c6c8149efa1b6196bd7ee74e4061be7aa"
+  },
+  "dev/wrapper-coder/tools/host_server.py": {
+    "after_sha256": "c8db818878ebd6f96fb0f2b506aeb3dc4acdd48974af51dcaacdf09ccc2cce0f",
+    "before_sha256": "ee423bc1f93bbaba54168f3119e5aeed264634a3b4aa54df8ed752a0914b0889"
+  },
+  "dev/wrapper-coder/tools/ordinary_validation_lane.py": {
+    "after_sha256": "31f892db805286fd2c56794c9d6078483e831126b3b4f2dcb8b0511b91750cf3",
+    "before_sha256": "df8f5ecfb456e0291b4eebe831867107dac5f61e1543f15843986cae79850581"
+  },
+  "dev/wrapper-coder/tools/sheet_wrapper_pickup.py": {
+    "after_sha256": "894a1d0e8d586800a4121ef073bf40f59b98cfe9308abc37e8cd68306277fb51",
+    "before_sha256": "9389199d865e6c721a16005261b6f976f35b29cbb0815b546937eb219a74370f"
+  },
+  "dev/wrapper-coder/tools/sheet_wrapper_supervision.py": {
+    "after_sha256": "e2ed48e2ddada090dfb65e12a5910b5eb91b406fe2509ef351ee2a416f353fe8",
+    "before_sha256": "f6a6ec2bcb2667628ab94673cf1a7d6e61652f50630438cca10d7eebee38f3a8"
+  },
+  "src/job_search_helper/company_repair_escalation.py": {
+    "after_sha256": "cf4bcb8c240f211b3037ab677bfeeec94615754262c44be0409eebede3bec031",
+    "before_sha256": "e29252bd2090c16e64fa5e71080d7622d642a95aa72ae700b4b3bc2adaf0362f"
+  },
+  "src/job_search_helper/company_repair_host_adapter.py": {
+    "after_sha256": "3e05b43e936b9942030e0398ed75f574c65397de9f5a722cf483a1704e85d12b",
+    "before_sha256": "f50feb28f26f7ae3e70b88806a2abf7ef2a27216ac7d9a910eba3abe7cb2bd00"
+  },
+  "src/job_search_helper/company_repair_native_task_observation.py": {
+    "after_sha256": "49dae431a00ae9c220ca01f45fb151185de544e06c0ac189fdc42dc240d0ffe6",
+    "before_sha256": "5e658c27d84193e4dae345e1706b1ddd9687dd828fe8bc93f1c825ecd1daad28"
+  },
+  "src/job_search_helper/installed_wrapper_validation.py": {
+    "after_sha256": "f637f9dc6a683d2dffc4a3a7bc79a4d841500e78ab49e8902c9a870b858ee73c",
+    "before_sha256": "d9bc3a911c56e5735a33df3d92d7a32b4aa27e905a032d6811b0fe23230f8b93"
+  },
+  "src/job_search_helper/runner.py": {
+    "after_sha256": "68bf26b752a1b8e9bb806419441ec630daea9360bcf3ac54dcf546cd75d881f9",
+    "before_sha256": "9b37a94fdbfbb78de71847302d613c054f4c67a9a73d4b554a8e51ba9248465e"
+  },
+  "tests/test_company_repair_escalation.py": {
+    "after_sha256": "4166b937efba1a1c0ceea923447d1e5c1a1b1b3bdecf1a51b7c2c9725c17e2a7",
+    "before_sha256": "461900b459a74d830537ed2528e8d8a0b7b50f98a34bb76e7e2d3c527a66be11"
+  },
+  "tests/test_company_repair_host_adapter.py": {
+    "after_sha256": "119a8de135f6c8f29e78be461f0db188802bdf273479daf82d7e153af479568f",
+    "before_sha256": "5dcf799d79b360e89f508a1ef1fbd5e2775158590d904a8644a617c43ebbf918"
+  },
+  "tests/test_installed_wrapper_validation.py": {
+    "after_sha256": "39786ebf7dae7a62c3919e1d279cead446958e021e2080d9e2eab2b310e58c96",
+    "before_sha256": "a08f6f9ca5b3f06ef41f55f1a356261ccf395469062197f724d50b0666391a1c"
+  }
+}

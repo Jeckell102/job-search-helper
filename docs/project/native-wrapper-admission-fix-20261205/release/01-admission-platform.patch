@@ -1,0 +1,1108 @@
+--- a/src/job_search_helper/company_repair_escalation.py
++++ b/src/job_search_helper/company_repair_escalation.py
+@@ -180,10 +180,15 @@
+     evidence_code: str
+     failure_fingerprint: str
+     native_observation_sha256: str
++    candidate_task_id: str | None = None
+ 
+     @property
+     def fingerprint(self):
+-        return _digest({"schema": SCHEMA, **asdict(self)})
++        data = asdict(self)
++        if self.candidate_task_id is None:
++            # Preserve every previously recorded generic/legacy packet hash.
++            del data["candidate_task_id"]
++        return _digest({"schema": SCHEMA, **data})
+ 
+     @property
+     def request_identity(self):
+@@ -191,9 +196,12 @@
+ 
+     @property
+     def operation_id(self):
+-        # Native registry is keyed by company/source/failure lineage, not cycle.
+-        return _digest({"schema": SCHEMA, "lineage": [
+-            self.company_id, self.source_revision, self.failure_fingerprint]})
++        lineage = [self.company_id, self.source_revision, self.failure_fingerprint]
++        if self.candidate_task_id is not None:
++            # Validation consumes an existing native task, not a new lineage enrollment.
++            return _digest({"schema": SCHEMA, "validation_candidate": self.candidate_task_id,
++                            "lineage": lineage})
++        return _digest({"schema": SCHEMA, "lineage": lineage})
+ 
+ 
+ @dataclass(frozen=True)
+@@ -457,6 +465,13 @@
+     if not isinstance(receipt.request_identity, Mapping):
+         return False
+     identity = dict(receipt.request_identity)
++    if packet.candidate_task_id is not None:
++        if identity != packet.request_identity or receipt.state == "ABSENT":
++            return False
++        if receipt.state not in {"HELD", "UNCERTAIN", "DISPATCHING"}:
++            return receipt.task_id == packet.candidate_task_id
++        if receipt.task_id not in {None, packet.candidate_task_id}:
++            return False
+     return (_ordinary_failure_request(identity)
+             and all(identity[k] == packet.request_identity[k] for k in FIELDS if k != "cycle_id")
+             and (receipt.state != "ABSENT" or identity == packet.request_identity))
+@@ -502,7 +517,7 @@
+ 
+ 
+ def plan_escalation(observation, evidence, *, read_current_company,
+-                    read_typed_producer, read_host_receipt):
++                    read_typed_producer, read_host_receipt, candidate_task_id=None):
+     """Plan using read-only callbacks to the current source and native owner.
+ 
+     No callback is invoked for holds, retries or publication-only cases.
+@@ -516,6 +531,9 @@
+     """
+     if not isinstance(observation, RepairObservation):
+         raise TypeError("Freeze the diagnostic observation before escalation.")
++    if candidate_task_id is not None and not (isinstance(candidate_task_id, str)
++                                                and re.fullmatch(r"WRAP-[a-f0-9]{10}", candidate_task_id)):
++        raise ValueError("Invalid selected validation task identity.")
+     disposition = observation.disposition
+     if (observation.manual_hold or observation.publication_pending or observation.retry_eligible
+             or observation.failure_category in {"access_denied", "temporary_transport"}
+@@ -568,7 +586,7 @@
+         observation.cycle_id, observation.company_id, observation.source_revision,
+         observation.observation_fingerprint, observation.runtime_release,
+         observation.configured_source, evidence, request["category"],
+-        request["evidence_code"], request["failure_fingerprint"], witness.native_observation_sha256,
++        request["evidence_code"], request["failure_fingerprint"], witness.native_observation_sha256, candidate_task_id,
+     )
+     try:
+         return _receipt_decision(read_host_receipt(packet.request_identity), packet)
+@@ -578,7 +596,7 @@
+ 
+ def dispatch_escalation(observation, evidence, *, read_current_company,
+                         read_typed_producer, read_host_receipt, reserve_existing, admit_existing,
+-                        enabled=False, settle_existing=None, retry_registered=None):
++                        enabled=False, settle_existing=None, retry_registered=None, candidate_task_id=None):
+     """Default-off bridge to native host admission (never calls inference).
+ 
+     The injected adapter is the native guarded registration/receipt owner. It
+@@ -596,7 +614,7 @@
+     decision = plan_escalation(observation, evidence,
+                                read_current_company=read_current_company,
+                                read_typed_producer=read_typed_producer,
+-                               read_host_receipt=read_host_receipt)
++                               read_host_receipt=read_host_receipt, candidate_task_id=candidate_task_id)
+     if decision.state != "READY_FOR_HOST":
+         return decision
+     packet = decision.packet
+@@ -639,7 +657,7 @@
+     fresh = plan_escalation(observation, evidence,
+                             read_current_company=read_current_company,
+                             read_typed_producer=read_typed_producer,
+-                            read_host_receipt=read_host_receipt)
++                            read_host_receipt=read_host_receipt, candidate_task_id=candidate_task_id)
+     if fresh.state != "READY_FOR_HOST":
+         return fresh
+     if fresh.packet.fingerprint != packet.fingerprint:
+--- a/src/job_search_helper/company_repair_host_adapter.py
++++ b/src/job_search_helper/company_repair_host_adapter.py
+@@ -226,7 +226,7 @@
+     def __init__(self, observation, evidence, *, read_current_company,
+                  read_native_snapshot, read_engineering_requests, read_owner,
+                  integration, read_evidence, selected_owner=None, enabled=False,
+-                 allow_historical_cycle=False):
++                 allow_historical_cycle=False, candidate_task_id=None):
+         if not isinstance(observation, RepairObservation) or not isinstance(evidence, RepairEngineeringEvidence):
+             raise TypeError("An exact diagnostic observation and engineering evidence are required.")
+         self.observation = observation
+@@ -240,6 +240,7 @@
+         self.selected_owner = selected_owner
+         self.enabled = enabled
+         self.allow_historical_cycle = allow_historical_cycle is True
++        self.candidate_task_id = candidate_task_id
+ 
+     @property
+     def release_state(self):
+@@ -283,6 +284,11 @@
+         receipt = self.read_owner(witness.row)
+         if not isinstance(receipt, HostReceipt):
+             return None
++        if self.candidate_task_id is not None:
++            if receipt.state in {"HELD", "UNCERTAIN", "DISPATCHING"}:
++                return receipt
++            if receipt.task_id != self.candidate_task_id or receipt.request_identity != identity:
++                return HostReceipt("HELD", identity)
+         # Preserve existing native receipt visibility even while off/held.
+         if receipt.state != "ABSENT":
+             return receipt
+@@ -318,6 +324,7 @@
+             read_current_company=self.read_current_company,
+             read_typed_producer=self.read_typed_producer,
+             read_host_receipt=self.read_host_receipt,
++            candidate_task_id=packet.candidate_task_id,
+         )
+         if decision.state != "READY_FOR_HOST" or decision.packet != packet:
+             return None
+--- a/src/job_search_helper/company_repair_native_task_observation.py
++++ b/src/job_search_helper/company_repair_native_task_observation.py
+@@ -4,7 +4,7 @@
+ scraper owner supplies the current typed observation readers. This module has
+ no database opener, task creator, worker, scheduler, or inference entrypoint.
+ """
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from contextlib import nullcontext
+ from hashlib import sha256
+ import json
+@@ -73,6 +73,26 @@
+         if owner is not None and callable(getattr(owner, 'retry_registered', None)):
+             retry_registered = lambda packet, intent: owner.retry_registered(
+                 packet, intent, intent_ledger)
++        candidate_id = getattr(adapter, 'candidate_task_id', None)
++        if candidate_id is not None:
++            legacy = plan_escalation(
++                observation, evidence, read_current_company=adapter.read_current_company,
++                read_typed_producer=adapter.read_typed_producer,
++                read_host_receipt=adapter.read_host_receipt)
++            if legacy.state not in {"READY_FOR_HOST", "EXISTING_HOST_TASK"}:
++                return NativeValidationResult(legacy)
++            current = intent_ledger.current(legacy.packet.operation_id)
++            scope = owner.validation_operation_scope(legacy.packet, candidate_id, current, intent_ledger)
++            if scope is None:
++                return NativeValidationResult(EscalationDecision("HOST_HELD", legacy.packet))
++            if scope == "legacy":
++                candidate_id = None
++            if legacy.state == "EXISTING_HOST_TASK":
++                # An existing PAUSED row by itself never authorizes replay.
++                packet = replace(legacy.packet, candidate_task_id=candidate_id)
++                if not owner.authenticated_validation_retry(
++                        packet, intent_ledger.current(packet.operation_id), legacy.task_id):
++                    return NativeValidationResult(EscalationDecision("HOST_HELD", packet, legacy.task_id))
+         decision = dispatch_escalation(
+             observation, evidence,
+             read_current_company=adapter.read_current_company,
+@@ -82,10 +102,14 @@
+             admit_existing=adapter.admit_existing,
+             settle_existing=intent_ledger.record_registered,
+             retry_registered=retry_registered,
++            candidate_task_id=candidate_id,
+             enabled=True,
+         )
+     if decision.state not in {"HOST_TASK_CONFIRMED", "EXISTING_HOST_TASK"}:
+         return NativeValidationResult(decision)
++    selected = getattr(adapter, 'candidate_task_id', None)
++    if selected is not None and decision.task_id != selected:
++        return NativeValidationResult(EscalationDecision("HOST_RECEIPT_UNVERIFIED", decision.packet))
+     try:
+         validation = validate(decision.packet, decision.task_id)
+     except Exception as exc:  # feedback is durable, but failure stays visible
+--- a/src/job_search_helper/installed_wrapper_validation.py
++++ b/src/job_search_helper/installed_wrapper_validation.py
+@@ -2,6 +2,13 @@
+ from __future__ import annotations
+ 
+ import json
++import os
++import inspect
++import ast
++import sys
++from difflib import SequenceMatcher
++from datetime import datetime, timezone
++from hashlib import sha256
+ from contextlib import closing
+ from pathlib import Path
+ 
+@@ -10,20 +17,123 @@
+ from .browser_scraper import with_browser_fallback
+ from .company_events import source_revision
+ from .integration_release import (assert_release_settled, source_tree_digest,
+-                                  config_tree_digest, dependency_manifest_digest, _write_json)
++                                  config_tree_digest, dependency_manifest_digest, digest, _write_json, _read_json)
+ 
+ 
+ 
+ # Stable result schema for coordinator feedback.
+ # Stable result schema for coordinator feedback.
+ LIVE_VALIDATION_SCHEMA = 'ordinary-wrapper-live-validation-v1'
+-def run(company_id, revision, output, release_id):
++def _utc():
++    return datetime.now(timezone.utc).isoformat()
++
++
++def candidate_execution_witness(project, candidate):
++    """Find actual changed wrapper call targets, not mere dispatch-file loading.
++
++    For a dispatcher-only route, the modified return must call a real
++    provider function, imported from the same package. For changed provider
++    modules, bind the actual changed function. A missing callable is a
++    candidate defect rather than permission to claim fallback as validation.
++    """
++    project = Path(project)
++    prefix = 'src/job_search_helper/'
++    calls = set()
++    sources = candidate['source_bytes']
++    for name, source in sources.items():
++        before = (project / name).read_bytes() if (project / name).exists() else b''
++        old, new = before.decode().splitlines(), source.decode().splitlines()
++        changed = {line for tag, _, _, lo, hi in SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
++                   if tag != 'equal' for line in range(lo+1, hi+1)}
++        tree = ast.parse(source)
++        if name == prefix+'ats.py':
++            imports = {}
++            for node in ast.walk(tree):
++                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module and node.module.isidentifier():
++                    for alias in node.names:
++                        imports.setdefault(alias.asname or alias.name, set()).add(
++                            (prefix+node.module+'.py', alias.name))
++            for node in ast.walk(tree):
++                if (isinstance(node, ast.Return) and node.lineno in changed
++                        and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)):
++                    options = imports.get(node.value.func.id, set())
++                    if len(options) == 1 and next(iter(options))[1].startswith('fetch_'):
++                        calls.update(options)
++        else:
++            # A changed provider module must reach a concrete fetch entry,
++            # not a generic helper that happens to run in browser fallback.
++            if changed:
++                for node in tree.body:
++                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('fetch_'):
++                        calls.add((name, node.name))
++    expected = []
++    for name, function in sorted(calls):
++        path = project/name
++        data = sources.get(name)
++        if data is None:
++            if not path.is_file() or path.is_symlink():
++                raise ValueError('Tested wrapper references a missing provider module: '+name)
++            data = path.read_bytes()
++        if not any(isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name==function
++                   for node in ast.walk(ast.parse(data))):
++            raise ValueError('Tested wrapper references a missing provider callable: '+function)
++        expected.append({'path':name,'function':function,'sha256':sha256(data).hexdigest()})
++    if not expected:
++        raise ValueError('No executable changed wrapper callable can be bound to the live scan.')
++    return expected
++
++
++def _handoff_binding(handoff, company_id, revision, release_id, journal):
++    if (not isinstance(handoff, dict) or handoff.get('schema') != 'ordinary-wrapper-handoff-v1'
++            or handoff.get('company_id') != company_id
++            or handoff.get('source_revision') != revision
++            or handoff.get('release_id') != release_id
++            or handoff.get('release_manifest_sha256') != journal.get('manifest_sha256')
++            or handoff.get('source_manifest_sha256') != journal['release']['source_manifest_sha256']):
++        raise ValueError('Installed wrapper handoff identity changed')
++    changed = handoff.get('changed_files')
++    if not isinstance(changed, dict) or not changed:
++        raise ValueError('No exact tested wrapper files in handoff')
++    root = cli.PROJECT_ROOT.resolve()
++    # Authenticate the dispatcher file in the fresh interpreter, not a module
++    # already cached in the wrapper host before installation.
++    loaded = Path(inspect.getsourcefile(fetch_inventory)).resolve()
++    if loaded != root / 'src/job_search_helper/ats.py':
++        raise ValueError('Scraper imported a different dispatcher')
++    actual = {}
++    for name, expected in changed.items():
++        path = root / name
++        if (path.parent != root / 'src/job_search_helper' or path.suffix != '.py'
++                or not path.is_file() or path.is_symlink()):
++            raise ValueError('Wrapper source file missing or outside its package')
++        actual[name] = sha256(path.read_bytes()).hexdigest()
++        if actual[name] != expected:
++            raise ValueError('Loaded release differs from exact tested wrapper')
++    expected_calls = handoff.get('expected_calls')
++    if not isinstance(expected_calls,list) or not expected_calls:
++        raise ValueError('Missing exact wrapper execution witness')
++    for call in expected_calls:
++        path = root / call['path']
++        if (path.parent != root/'src/job_search_helper' or path.is_symlink()
++                or not path.is_file() or sha256(path.read_bytes()).hexdigest()!=call['sha256']):
++            raise ValueError('Expected wrapper executable changed')
++    return {'handoff_sha256': digest(handoff), 'operation_id': handoff['operation_id'],
++            'task_id': handoff['task_id'], 'cycle_id': handoff['cycle_id'],
++            'wrapper_version': handoff['wrapper_version'], 'changed_files': actual,
++            'dispatcher_sha256': sha256(loaded.read_bytes()).hexdigest(),
++            'source_manifest_sha256': journal['release']['source_manifest_sha256'],
++            'scraper_pid': os.getpid()}
++
++
++def run(company_id, revision, output, release_id, *, handoff_path=None):
+     cli.load_environment(cli.PROJECT_ROOT / '.env')
+     database = cli.state_path().resolve(strict=True)
+     if cli.storage_backend() != 'sqlite':
+         raise ValueError('Installed wrapper validation requires the SQLite runtime')
+     output = Path(output).resolve()
+     root = database.parent
++    handoff = _read_json(Path(handoff_path)) if handoff_path else None
++    proof = None
+     with cli.writer_lock(root / cli.scraper_lock_name()):
+         journal = assert_release_settled(root)
+         if not journal or journal.get('state') != 'COMPLETE' or journal.get('release_id') != release_id:
+@@ -41,10 +151,46 @@
+             company = dict(matches[0][1])
+             if source_revision(company) != revision:
+                 raise ValueError('Installed wrapper validation source revision changed')
+-            inventory = with_browser_fallback(fetch_inventory)(
++            if handoff is not None:
++                proof = _handoff_binding(handoff, company_id, revision, release_id, journal)
++                proof.update(started_at=_utc())
++                start = {**proof, 'company_id': company_id, 'source_revision': revision,
++                         'release_id': release_id, 'state': 'STARTED'}
++                _write_json(output.with_suffix('.started.json'), start)
++            calls = []
++            direct_outcomes = []
++            def direct(*args, **kwargs):
++                if proof is None:
++                    return fetch_inventory(*args, **kwargs)
++                profile = sys.getprofile()
++                root_dir = cli.PROJECT_ROOT.resolve()
++                targets = {(str(root_dir/c['path']),c['function']):c for c in handoff['expected_calls']}
++                def observe_wrapper_call(frame,event,_arg):
++                    if event == 'call':
++                        call = targets.get((frame.f_code.co_filename,frame.f_code.co_name))
++                        if call is not None and call not in calls:
++                            calls.append(call)
++                sys.setprofile(observe_wrapper_call)
++                try:
++                    result = fetch_inventory(*args, **kwargs)
++                finally:
++                    sys.setprofile(profile)
++                direct_outcomes.append({'status':result.status,
++                                        'count':len(result.jobs) if isinstance(result.jobs,list) else 0,
++                                        'verified_zero':bool(result.verified_zero)})
++                return result
++            inventory = with_browser_fallback(direct if proof is not None else fetch_inventory)(
+                 company.get('ATS / Source', ''), company.get('Official Careers URL', ''),
+                 company_id, company.get('Company', ''),
+             )
++            if proof is not None:
++                if (_handoff_binding(handoff, company_id, revision, release_id,
++                                      assert_release_settled(root)) !=
++                        {k: v for k, v in proof.items() if k != 'started_at'}):
++                    raise ValueError('Wrapper binding changed during the scan')
++                proof['completed_at'] = _utc()
++                proof['wrapper_invocations'] = calls
++                proof['direct_outcomes'] = direct_outcomes
+     jobs = inventory.jobs if isinstance(inventory.jobs, list) else []
+     passed = inventory.status == 'complete' and (bool(jobs) or bool(inventory.verified_zero))
+     result = {
+@@ -60,6 +206,14 @@
+         'source_url': inventory.source_url,
+         'ats': inventory.ats,
+     }
++    if proof is not None:
++        result.update(proof, state='COMPLETED')
++        if not proof['wrapper_invocations']:
++            result.update(result='FAIL', reason='Exact admitted wrapper was not invoked; fallback is not a validation proof.')
++        elif not proof['direct_outcomes'] or not all(
++                d['status']=='complete' and (d['count'] or d['verified_zero'])
++                for d in proof['direct_outcomes']):
++            result.update(result='FAIL', reason='Admitted wrapper ran but its direct inventory was incomplete; fallback cannot promote it.')
+     _write_json(output, result)
+     print(json.dumps(result, sort_keys=True))
+     return result
+--- a/src/job_search_helper/runner.py
++++ b/src/job_search_helper/runner.py
+@@ -1921,10 +1921,11 @@
+         parser.add_argument('--source-revision', required=True)
+         parser.add_argument('--output', required=True)
+         parser.add_argument('--release-id', required=True)
++        parser.add_argument('--handoff')
+         try:
+             args = parser.parse_args(arguments[1:])
+             from .installed_wrapper_validation import run
+-            run(args.company_id, args.source_revision, args.output, args.release_id)
++            run(args.company_id, args.source_revision, args.output, args.release_id, handoff_path=args.handoff)
+             return 0
+         except helper_cli.WriterLockBusy as exc:
+             print(f'ERROR: {exc}', file=sys.stderr)
+--- a/tests/test_company_repair_escalation.py
++++ b/tests/test_company_repair_escalation.py
+@@ -557,3 +557,40 @@
+             producer_witness(o),row={**typed_row(o),**row_changes}))
+         assert result.state=="TYPED_PRODUCER_MISMATCH"
+     assert host.admissions==[]
++
++
++def test_distinct_existing_candidate_validation_operation_preserves_lineage_intent(tmp_path):
++    from job_search_helper.company_repair_escalation import _digest, SCHEMA
++    from dataclasses import asdict
++    host = NativeHostFixture()
++    ledger = AdmissionIntentLedger(tmp_path / 'candidate-intents.db')
++    first = host.dispatch(reserve_existing=ledger.reserve, settle_existing=ledger.record_registered)
++    assert first.state == 'HOST_TASK_CONFIRMED'
++    original = ledger.current(first.packet.operation_id)
++    # Historical fingerprints remain byte-for-byte compatible.
++    old_data = asdict(first.packet)
++    del old_data['candidate_task_id']
++    assert first.packet.fingerprint == _digest({'schema': SCHEMA, **old_data})
++    second_obs = observation(cycle_id='CYC-000000000002')
++    second_id = 'WRAP-abcdef0123'
++    request = {k: typed_row(second_obs)[k] for k in first.packet.request_identity}
++    host.receipt = HostReceipt('CANDIDATE_READY', request, second_id)
++
++    def admit(packet, intent):
++        assert packet.candidate_task_id == second_id
++        host.receipt = HostReceipt('REGISTERED', request, second_id)
++        return host.receipt
++
++    second = host.dispatch(obs=second_obs, candidate_task_id=second_id,
++                           reserve_existing=ledger.reserve, settle_existing=ledger.record_registered,
++                           admit_existing=admit)
++    assert second.state == 'HOST_TASK_CONFIRMED'
++    assert second.task_id == second_id
++    assert second.packet.operation_id != first.packet.operation_id
++    assert ledger.current(first.packet.operation_id) == original
++    assert ledger.current(second.packet.operation_id).state == 'REGISTERED'
++    # The selected scope must not accept another task or another cycle.
++    host.receipt = HostReceipt('REGISTERED', request, TASK)
++    assert host.dispatch(obs=second_obs, candidate_task_id=second_id).state == 'HOST_RECEIPT_UNVERIFIED'
++    host.receipt = HostReceipt('REGISTERED', first.packet.request_identity, second_id)
++    assert host.dispatch(obs=second_obs, candidate_task_id=second_id).state == 'HOST_RECEIPT_UNVERIFIED'
+--- a/tests/test_company_repair_host_adapter.py
++++ b/tests/test_company_repair_host_adapter.py
+@@ -370,3 +370,156 @@
+     bridge=native["adapter"](enabled=True)
+     outcome=native["plan"](bridge)
+     assert outcome.state=="EXISTING_HOST_TASK" and outcome.task_id==second
++
++
++def test_actual_owner_handoffs_successor_without_replacing_settled_legacy_receipt(native, tmp_path, monkeypatch):
++    from types import SimpleNamespace
++    from threading import RLock
++    from coordinator_store import Store
++    from coordinator_acceptance import digest
++    from sheet_wrapper_pickup import ControllerSelectedPausedOwner
++    from job_search_helper.ordinary_wrapper_attempts import attempt_key
++    from job_search_helper.company_repair_native_task_observation import admit_and_validate_native_task
++    from job_search_helper.company_repair_escalation import AdmissionIntent
++
++    monkeypatch.setenv('WRAPPER_WORKFLOW_REPAIR_PILOT', 'ordinary')
++    request = native['request']
++    old_request = dict(request, cycle_id='CYC-000000000099')
++    old_id, new_id = 'WRAP-0123456789', 'WRAP-abcdef0123'
++    store = Store(tmp_path / 'owner', company_revision_resolver=lambda _: request['source_revision'])
++    owner = ControllerSelectedPausedOwner(SimpleNamespace(store=store))
++    def read_owner(row):
++        with store.connect() as db:
++            return native_owner_receipt(db, row, registration=native['_registration'],
++                    prior_engineering_attempt=native['prior_engineering_attempt'], controls=native['control'])
++    bridge = native['adapter'](enabled=True, selected_owner=owner,
++                               candidate_task_id=new_id, read_owner=read_owner)
++    ledger = AdmissionIntentLedger(tmp_path / 'real-ints.db')
++    with store.connect() as db:
++        owner._ensure_table(db)
++        for i, state in enumerate([
++            dict(id=old_id, status='PAUSED_TEST_FAILURE', sheet_wrapper_request=old_request,
++                 stop_requested=False, ordinary_wrapper_predecessor=None),
++            dict(id=new_id, status='AWAITING_LIVE_VALIDATION', sheet_wrapper_request=request,
++                 stop_requested=False, ordinary_wrapper_predecessor=old_id,
++                 integration_identity={'company_id': request['company_id']}),
++        ], 1):
++            db.execute('INSERT INTO tasks VALUES (?,?)', (state['id'],json.dumps(state)))
++            db.execute('INSERT INTO settings VALUES (?,?)', (attempt_key(request,i),json.dumps(state['id'])))
++    legacy = native['plan'](bridge).packet
++    assert legacy is not None
++    # Create real durable legacy intent and authenticated old receipt.
++    legacy = replace(legacy, cycle_id=old_request['cycle_id'])
++    intent = ledger.reserve(legacy)
++    receipt = HostReceipt('REGISTERED', old_request, old_id)
++    ledger.record_registered(legacy,intent,receipt)
++    raw = dict(state='REGISTERED', request_identity=old_request, task_id=old_id)
++    material = dict(operation_id=intent.operation_id, packet_fingerprint=intent.packet_fingerprint,
++                    intent_id=intent.intent_id, task_state='PAUSED', host_receipt=raw)
++    with store.connect() as db:
++        db.execute('INSERT INTO company_repair_admissions VALUES (?,?,?,?,?,?)',
++                   (intent.operation_id,intent.packet_fingerprint,intent.intent_id,digest(material),'PAUSED',json.dumps(raw)))
++    owner.record_validation_feedback(legacy,old_id,{'result':'FAIL','reason':'fixture partial'})
++    with store.connect() as db:
++        old_receipt = db.execute('SELECT * FROM company_repair_admissions').fetchone()
++        # unresolved legacy intent, missing feedback and stopped candidate remain held
++    current = ledger.current(intent.operation_id)
++    assert owner.validation_operation_scope(legacy, new_id, current) is None  # wrong cycle
++    packet = native['plan'](bridge).packet
++    assert owner.validation_operation_scope(packet,new_id,replace(current,state='RESERVED')) is None
++    assert owner.validation_operation_scope(packet,new_id,current) == 'candidate'
++    class ScopedIntentRead:
++        def current(self, operation_id):
++            return replace(current,state='RESERVED',operation_id=operation_id)
++    assert owner.validation_operation_scope(packet,new_id,current,ScopedIntentRead()) is None
++    seen=[]
++    def validate(packet, task):
++        assert task==new_id and packet.candidate_task_id==new_id
++        assert store.get(task)['status']=='PAUSED'
++        seen.append(task)
++        return {'result':'PASS','count':1}
++    result=admit_and_validate_native_task(native['obs'],native['evidence'],controller_lock=RLock(),
++        intent_ledger=ledger,adapter=bridge,validate=validate)
++    assert result.decision.state=='HOST_TASK_CONFIRMED'
++    assert seen==[new_id]
++    assert store.get(new_id)['status']=='LIVE_VALIDATED'
++    with store.connect() as db:
++        assert db.execute('SELECT * FROM company_repair_admissions WHERE operation_id=?',(intent.operation_id,)).fetchone()==old_receipt
++        assert db.execute('SELECT result FROM company_repair_validation_feedback WHERE task_id=?',(old_id,)).fetchone()==('FAIL',)
++        assert db.execute('SELECT result FROM company_repair_validation_feedback WHERE task_id=?',(new_id,)).fetchone()==('PASS',)
++
++
++
++def test_selected_proof_cannot_resume_rotation_before_matching_readback(native, tmp_path, monkeypatch):
++    from types import SimpleNamespace
++    from threading import Event, RLock
++    from coordinator_store import Store
++    import sheet_wrapper_pickup as pickup
++    from job_search_helper.ordinary_wrapper_attempts import attempt_key
++    from job_search_helper.integration_release import digest
++
++    monkeypatch.setenv('WRAPPER_WORKFLOW_REPAIR_PILOT', 'ordinary')
++    req = native['request']
++    tid = 'WRAP-abcdef0123'
++    store = Store(tmp_path/'owner', company_revision_resolver=lambda _:req['source_revision'])
++    coordinator = SimpleNamespace(store=store,control_lock=RLock(),stop=Event())
++    owner=pickup.ControllerSelectedPausedOwner(coordinator)
++    pickup.set_enabled(store,False)
++    state=dict(id=tid,status='AWAITING_LIVE_VALIDATION',sheet_wrapper_request=req,
++               stop_requested=False,ordinary_wrapper_predecessor=None,
++               integration_identity={'company_id':req['company_id']})
++    with store.connect() as db:
++        owner._ensure_table(db)
++        db.execute('INSERT INTO tasks VALUES (?,?)',(tid,json.dumps(state)))
++        db.execute('INSERT INTO settings VALUES (?,?)',(attempt_key(req,1),json.dumps(tid)))
++        for k in ('queue_enabled','campaign_enabled','autopilot_enabled'):
++            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(k,'false'))
++    assert pickup.arm_validation_proof(coordinator,tid)['rotation_paused']
++    with store.connect() as db:
++        assert not pickup.enabled(db)
++        assert pickup.validation_enabled(db,tid,req)
++        assert not pickup.validation_enabled(db,'WRAP-0000000001',req)
++    with pytest.raises(ValueError,match='no matching terminal'):
++        pickup.set_enabled(store,True)
++    with pytest.raises(ValueError,match='already owns'):
++        pickup.arm_validation_proof(coordinator,tid)
++    folder=store.base/tid
++    folder.mkdir(exist_ok=True)
++    call={'path':'src/job_search_helper/fake.py','function':'fetch_sample','sha256':'b'*64}
++    handoff=dict(task_id=tid,changed_files={'src/job_search_helper/ats.py':'a'*64},
++                 wrapper_version='test-version',release_id='REL-test',expected_calls=[call])
++    base=dict(company_id=req['company_id'],cycle_id=req['cycle_id'],source_revision=req['source_revision'],
++              task_id=tid,operation_id='op',handoff_sha256=digest(handoff),
++              changed_files=handoff['changed_files'],scraper_pid=123,wrapper_version=handoff['wrapper_version'],
++              release_id=handoff['release_id'])
++    end=dict(base,state='COMPLETED',result='PASS',wrapper_invocations=[call])
++    (folder/'ordinary-live-validation.handoff.json').write_text(json.dumps(handoff))
++    (folder/'ordinary-live-validation.started.json').write_text(json.dumps(dict(base,state='STARTED')))
++    (folder/'ordinary-live-validation.json').write_text(json.dumps(end))
++    with pytest.raises(ValueError,match='no matching terminal'):
++        pickup.set_enabled(store,True)
++    with store.connect() as db:
++        db.execute('CREATE TABLE company_repair_validation_feedback(operation_id TEXT PRIMARY KEY,packet_fingerprint TEXT,task_id TEXT,result TEXT,payload TEXT)')
++        db.execute('INSERT INTO company_repair_validation_feedback VALUES(?,?,?,?,?)',
++                   ('op','packet',tid,'PASS',json.dumps(end)))
++    with pytest.raises(ValueError,match='no matching terminal'):
++        pickup.set_enabled(store,True)
++    with store.connect() as db:
++        db.execute('INSERT INTO company_repair_admissions VALUES (?,?,?,?,?,?)',
++                   ('op','packet','intent',digest({'operation_id':'op','packet_fingerprint':'packet',
++                                                  'intent_id':'intent','task_state':'PAUSED',
++                                                  'host_receipt':{'state':'REGISTERED','task_id':tid,'request_identity':req}}),'PAUSED',
++                    json.dumps({'state':'REGISTERED','task_id':tid,'request_identity':req})))
++    # No invoked wrapper means even matching durable feedback cannot resume.
++    no_call=dict(end,result='FAIL',wrapper_invocations=[])
++    (folder/'ordinary-live-validation.json').write_text(json.dumps(no_call))
++    with store.connect() as db:
++        db.execute('UPDATE company_repair_validation_feedback SET result=?,payload=?',('FAIL',json.dumps(no_call)))
++    with pytest.raises(ValueError,match='no matching terminal'):
++        pickup.set_enabled(store,True)
++    (folder/'ordinary-live-validation.json').write_text(json.dumps(end))
++    with store.connect() as db:
++        db.execute('UPDATE company_repair_validation_feedback SET result=?,payload=?',('PASS',json.dumps(end)))
++    assert pickup.set_enabled(store,True)['enabled']
++    with store.connect() as db:
++        assert pickup.enabled(db) and pickup.validation_proof(db) is None
+--- a/tests/test_installed_wrapper_validation.py
++++ b/tests/test_installed_wrapper_validation.py
+@@ -44,3 +44,79 @@
+         assert result['result'] == 'PASS'
+         assert json.loads(output.read_text())['count'] == 1
+         assert json.loads(output.read_text())['release_id'] == 'REL-test'
++
++
++import pytest
++
++
++@pytest.mark.parametrize('invoke', [True, False])
++def test_bound_handoff_records_same_fresh_scraper_start_and_completion(monkeypatch, tmp_path, invoke):
++    from hashlib import sha256
++    from job_search_helper.integration_release import digest
++    from job_search_helper import installed_wrapper_validation as v
++    import inspect
++    root = Path(inspect.getsourcefile(v.fetch_inventory)).resolve().parents[2]
++    ats = root / 'src/job_search_helper/ats.py'
++    files = {'src/job_search_helper/ats.py': sha256(ats.read_bytes()).hexdigest()}
++    journal = {'state':'COMPLETE','release_id':'REL-test','manifest_sha256':'manifest',
++               'release': {'source_manifest_sha256':'source','config_sha256':'config',
++                           'dependency_manifest_sha256':'deps'}}
++    handoff = {'schema':'ordinary-wrapper-handoff-v1','company_id':'COMP-0001',
++               'source_revision':'a'*64,'release_id':'REL-test','release_manifest_sha256':'manifest',
++               'source_manifest_sha256':'source','operation_id':'operation',
++               'task_id':'WRAP-0123456789','cycle_id':'CYC-000000000001',
++               'wrapper_version':'tested-version','changed_files':files,
++               'expected_calls':[{'path':'src/job_search_helper/ats.py','function':'is_workday_host','sha256':files['src/job_search_helper/ats.py']}]}
++    req = tmp_path/'handoff.json'
++    req.write_text(json.dumps(handoff))
++    db = tmp_path/'state.db'; db.touch()
++    output = tmp_path/'result.json'
++    monkeypatch.setattr(v.cli,'PROJECT_ROOT',root)
++    monkeypatch.setattr(v.cli,'load_environment',lambda *a: None)
++    monkeypatch.setattr(v.cli,'state_path',lambda:db)
++    monkeypatch.setattr(v.cli,'storage_backend',lambda:'sqlite')
++    monkeypatch.setattr(v.cli,'writer_lock',lambda _: nullcontext())
++    monkeypatch.setattr(v.cli,'get_repository',lambda **kw:_Repository())
++    monkeypatch.setattr(v,'assert_release_settled',lambda _:journal)
++    monkeypatch.setattr(v,'source_tree_digest',lambda _:'source')
++    monkeypatch.setattr(v,'config_tree_digest',lambda _:'config')
++    monkeypatch.setattr(v,'dependency_manifest_digest',lambda _:'deps')
++    monkeypatch.setattr(v,'source_revision',lambda _:'a'*64)
++    calls=[]
++    def fetch(*args):
++        started=json.loads(output.with_suffix('.started.json').read_text())
++        assert started['state']=='STARTED' and started['handoff_sha256']==digest(handoff)
++        calls.append(args[2])
++        if invoke:
++            from job_search_helper.ats import is_workday_host
++            is_workday_host('example.test')
++        return Inventory('complete',[{'id':'1'}],source_url='https://example.test/jobs',ats='Example')
++    from job_search_helper import ats
++    monkeypatch.setattr(ats,'_fetch_inventory',lambda *args,**kwargs:fetch(*args))
++    monkeypatch.setattr(v,'with_browser_fallback',lambda direct:direct)
++    r=v.run('COMP-0001','a'*64,output,'REL-test',handoff_path=req)
++    assert calls==['COMP-0001']
++    assert r['state']=='COMPLETED' and r['changed_files']==files
++    assert r['result']==('PASS' if invoke else 'FAIL')
++    assert bool(r['wrapper_invocations']) is invoke
++    assert r['wrapper_version']=='tested-version'  and r['handoff_sha256']==digest(handoff)
++    assert json.loads(output.read_text())==r
++    assert r['scraper_pid']==json.loads(output.with_suffix('.started.json').read_text())['scraper_pid']
++
++
++
++def test_witness_binds_concrete_added_provider_and_rejects_missing_module(tmp_path):
++    from job_search_helper.installed_wrapper_validation import candidate_execution_witness
++    from hashlib import sha256
++    project=tmp_path
++    pkg=project/'src/job_search_helper'
++    pkg.mkdir(parents=True)
++    ats='src/job_search_helper/ats.py'
++    source=b"def dispatch(company):\n    if company=='A':\n        from .wrapper import fetch_a\n        return fetch_a(company)\n"
++    candidate={'source_bytes':{ats:source}}
++    with pytest.raises(ValueError,match='missing provider module'):
++        candidate_execution_witness(project,candidate)
++    module=b'def fetch_a(company):\n    return company\n'
++    (pkg/'wrapper.py').write_bytes(module)
++    assert candidate_execution_witness(project,candidate)==[
++        {'path':'src/job_search_helper/wrapper.py','function':'fetch_a','sha256':sha256(module).hexdigest()}]
+--- a/dev/wrapper-coder/tools/coordinator.py
++++ b/dev/wrapper-coder/tools/coordinator.py
+@@ -500,6 +500,11 @@
+ 
+     def command(self, data):
+         action = data.get('action')
++        if action == 'sheet-validation-proof':
++            if set(data) != {'action', 'task_id'}:
++                raise ValueError('Select precisely one wrapper task for the proof scan.')
++            from sheet_wrapper_pickup import arm_validation_proof
++            return arm_validation_proof(self, data['task_id'])
+         if action in ('sheet-pickup-pause', 'sheet-pickup-resume'):
+             if set(data) != {'action'}:
+                 raise ValueError('Sheet pickup control accepts only the action.')
+--- a/dev/wrapper-coder/tools/host_server.py
++++ b/dev/wrapper-coder/tools/host_server.py
+@@ -155,6 +155,13 @@
+             or os.environ.get('WRAPPER_WORKFLOW_REPAIR_SOURCE', 'workflow') != 'workflow'
+             or os.environ.get('WRAPPER_SHEET_REQUEST_PICKUP', '1') != '1'):
+         return {'state': 'ORDINARY_VALIDATION_DISABLED'}
++    from sheet_wrapper_pickup import validation_proof, enabled
++    with coordinator.store.connect() as db:
++        proof = validation_proof(db)
++        if proof is None and not enabled(db):
++            return {'state': 'ORDINARY_VALIDATION_PAUSED'}
++    if proof is not None:
++        return tick(coordinator, JOB_SEARCH_ROOT, [proof['request']], only_task_id=proof['task_id'])
+     # Recover only the two known pre-installation failure results. This is a
+     # one-time lifecycle correction for existing tasks, not a new candidate
+     # selection or a repeated offline-validation campaign.
+@@ -369,6 +376,11 @@
+             db.execute('PRAGMA query_only=1')
+             db.execute('BEGIN')
+             controls = _controls(db, coordinator.stop.is_set(), pickup, InferenceStore)
++            from dataclasses import replace
++            controls = replace(controls, pickup_enabled=pickup.validation_enabled(db, task_id, request))
++            if not controls.idle_for_new_engineering:
++                from job_search_helper.company_repair_escalation import HostReceipt
++                return HostReceipt('HELD', request)
+             return __import__('job_search_helper.company_repair_host_adapter', fromlist=['native_owner_receipt']).native_owner_receipt(
+                 db, row, registration=_registration,
+                 prior_engineering_attempt=prior_engineering_attempt, controls=controls)
+@@ -395,7 +407,7 @@
+             read_owner=read_owner, integration=integration,
+             read_evidence=lambda kind, expected: evidence_bytes[kind] if kind in evidence_bytes
+             and sha256(evidence_bytes[kind]).hexdigest() == expected else None,
+-            selected_owner=owner, enabled=True, allow_historical_cycle=True)
++            selected_owner=owner, enabled=True, allow_historical_cycle=True, candidate_task_id=task_id)
+ 
+     def validate(packet, admitted_task_id):
+         from coordinator_baseline import ROOT_INPUTS
+@@ -443,6 +455,11 @@
+                 raise ValueError('The admitted wrapper origin is unavailable.')
+             company = dict(rows[0][1])
+         task_folder = coordinator.store.base / admitted_task_id
++        output = task_folder / 'ordinary-live-validation.json'
++        if output.exists() or output.with_suffix('.started.json').exists():
++            raise ValueError('An existing live scan receipt requires reconciliation.')
++        from job_search_helper.installed_wrapper_validation import candidate_execution_witness
++        expected_calls = candidate_execution_witness(JOB_SEARCH_ROOT, candidate)
+         with TemporaryDirectory(prefix='.live-install-', dir=task_folder) as temporary:
+             candidate_root = Path(temporary) / 'candidate'
+             manifest = freeze_candidate(JOB_SEARCH_ROOT, candidate_root, candidate, cycle, company)
+@@ -464,9 +481,45 @@
+                 verify=verify,
+                 preinstall=lambda exact: _require_idle_installation(cli.state_path(), exact),
+             )
+-        from job_search_helper.installed_wrapper_validation import run
+-        output = coordinator.store.base / admitted_task_id / 'ordinary-live-validation.json'
+-        result = run(packet.company_id, packet.source_revision, output, release['release_id'])
++        from job_search_helper.integration_release import _write_json, _read_json
++        import subprocess
++        handoff_path = output.with_suffix('.handoff.json')
++        handoff = {
++            'schema': 'ordinary-wrapper-handoff-v1',
++            'operation_id': packet.operation_id, 'task_id': admitted_task_id,
++            'company_id': packet.company_id, 'cycle_id': packet.cycle_id,
++            'source_revision': packet.source_revision,
++            'wrapper_version': manifest_digest(after),
++            'changed_files': candidate['after'], 'expected_calls': expected_calls,
++            'release_id': release['release_id'],
++            'release_manifest_sha256': release['manifest_sha256'],
++            'source_manifest_sha256': release['release']['source_manifest_sha256'],
++        }
++        _write_json(handoff_path, handoff)
++        # An isolated cache prefix prevents reuse of any pre-install bytecode.
++        with TemporaryDirectory(prefix='.scraper-bytecode-', dir=task_folder) as cache:
++            child = subprocess.run(
++                [str(JOB_SEARCH_ROOT / 'job-search-scraper'), 'validate-installed-wrapper',
++             '--company-id', packet.company_id, '--source-revision', packet.source_revision,
++             '--release-id', release['release_id'], '--output', str(output),
++             '--handoff', str(handoff_path)],
++                cwd=JOB_SEARCH_ROOT, env={**os.environ, 'PYTHONPATH': str(JOB_SEARCH_ROOT / 'src'),
++                                          'PYTHONPYCACHEPREFIX': cache,
++                                          'PYTHONDONTWRITEBYTECODE': '1'},
++                capture_output=True, text=True, timeout=300)
++        if child.returncode:
++            raise ValueError('Clean scraper validation failed before terminal readback: ' +
++                             child.stderr.strip()[-300:])
++        result = _read_json(output)
++        started = _read_json(output.with_suffix('.started.json'))
++        if (result.get('state') != 'COMPLETED' or started.get('state') != 'STARTED'
++                or result.get('handoff_sha256') != digest(handoff)
++                or started.get('handoff_sha256') != digest(handoff)
++                or result.get('scraper_pid') != started.get('scraper_pid')
++                or result.get('scraper_pid') == os.getpid()
++                or result.get('changed_files') != candidate['after']
++                or result.get('release_id') != release['release_id']):
++            raise ValueError('Clean scraper readback does not bind the admitted wrapper.')
+         return dict(result, installed_release_id=release['release_id'],
+                     installed_manifest_sha256=release['manifest_sha256'])
+ 
+--- a/dev/wrapper-coder/tools/ordinary_validation_lane.py
++++ b/dev/wrapper-coder/tools/ordinary_validation_lane.py
+@@ -31,11 +31,11 @@
+ 
+ 
+ def target(coordinator, db, task_id, request):
+-    from sheet_wrapper_pickup import enabled, registered
++    from sheet_wrapper_pickup import validation_enabled, registered
+ 
+     store = coordinator.store
+     task = registered(db, request)
+-    if (coordinator.stop.is_set() or not enabled(db) or not task or task['id'] != task_id
++    if (coordinator.stop.is_set() or not validation_enabled(db, task_id, request) or not task or task['id'] != task_id
+             or task.get('status') not in {'AWAITING_LIVE_VALIDATION', 'PAUSED'}
+             or task.get('status') == 'PAUSED' and task.get('live_validation_retry_count') != 1
+             or task.get('stop_requested')
+@@ -104,13 +104,13 @@
+         yield
+ 
+ 
+-def tick(coordinator, project, requests):
++def tick(coordinator, project, requests, *, only_task_id=None):
+     from sheet_wrapper_supervision import _check_waiting
+ 
+     with try_lock(coordinator.store.base / 'ordinary-validator.lock') as acquired:
+         if not acquired:
+             return {'state': 'ORDINARY_VALIDATION_BUSY'}
+-        result = _check_waiting(coordinator, project, ordinary_requests=requests, lane='validation')
++        result = _check_waiting(coordinator, project, ordinary_requests=requests, lane='validation', only_task_id=only_task_id)
+         return result or {'state': 'ORDINARY_VALIDATION_WAITING'}
+ 
+ 
+--- a/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
+@@ -23,6 +23,7 @@
+ AUTOMATIC_START = ContextVar('ordinary_wrapper_automatic_start', default=None)
+ CONTROL = 'sheet_wrapper_pickup_enabled'
+ CONTROL_SCOPE = 'sheet_wrapper_pickup_scope'
++VALIDATION_PROOF = 'ordinary_wrapper_validation_proof'
+ WORKFLOW_SCOPE_ENV = 'WRAPPER_WORKFLOW_REPAIR_PILOT'
+ SUCCESSFACTORS_SCOPE = 'successfactors'
+ ORDINARY_SCOPE = 'ordinary'
+@@ -99,6 +100,106 @@
+             intent_id TEXT NOT NULL UNIQUE, receipt_sha256 TEXT NOT NULL,
+             state TEXT NOT NULL, native_task_absent INTEGER NOT NULL,
+             unresolved_inference INTEGER NOT NULL, late_commit_fenced INTEGER NOT NULL)''')
++
++    def validation_operation_scope(self, packet, candidate_id, legacy_intent, intent_ledger=None):
++        """Scope only an existing offline-ready successor; never discard old intents."""
++        from dataclasses import replace
++        from job_search_helper.company_repair_host_adapter import _verified_native_lineage
++        with self.coordinator.store.connect() as db:
++            try:
++                lineage, _ = _verified_native_lineage(db, packet.request_identity)
++                states = list(lineage.values())
++                current = states[-1] if states else {}
++                if (current.get('id') != candidate_id
++                        or current.get('sheet_wrapper_request') != packet.request_identity
++                        or (current.get('status') != 'AWAITING_LIVE_VALIDATION'
++                            and not (current.get('status') == 'PAUSED'
++                                     and current.get('live_validation_retry_count') == 1))
++                        or current.get('stop_requested') is not False
++                        or current.get('inference_session_open')
++                        or ordinary_attempts.unsettled(db, candidate_id)):
++                    return None
++
++                def verified(intent):
++                    if intent.state != 'REGISTERED':
++                        return None
++                    receipt = self._decode_receipt(self._receipt_row(
++                        db, intent.operation_id, intent.intent_id))
++                    if (receipt is None or receipt.packet_fingerprint != intent.packet_fingerprint
++                            or receipt.task_state != 'PAUSED' or receipt.host_receipt.state != 'REGISTERED'
++                            or digest({'operation_id': receipt.operation_id,
++                                       'packet_fingerprint': receipt.packet_fingerprint,
++                                       'intent_id': receipt.intent_id, 'task_state': receipt.task_state,
++                                       'host_receipt': {'state': receipt.host_receipt.state,
++                                                        'request_identity': receipt.host_receipt.request_identity,
++                                                        'task_id': receipt.host_receipt.task_id}}) != receipt.receipt_sha256):
++                        return None
++                    return receipt
++
++                def settled(intent, receipt, prior):
++                    if (receipt is None or prior is None or prior['id'] != receipt.host_receipt.task_id
++                            or prior.get('sheet_wrapper_request') != receipt.host_receipt.request_identity
++                            or prior.get('status') not in {'PAUSED_TEST_FAILURE', 'LIVE_VALIDATED'}
++                            or ordinary_attempts.unsettled(db, prior['id'])):
++                        return False
++                    feedback = db.execute(
++                        'SELECT result FROM company_repair_validation_feedback WHERE operation_id=? '
++                        'AND packet_fingerprint=? AND task_id=?',
++                        (intent.operation_id, intent.packet_fingerprint, prior['id'])).fetchone()
++                    return feedback == ('PASS' if prior['status'] == 'LIVE_VALIDATED' else 'FAIL',)
++
++                # A scoped predecessor is not permission for another scan until
++                # that predecessor's own admission and validation are settled.
++                if intent_ledger is not None:
++                    for prior in states[:-1]:
++                        op = replace(packet, candidate_task_id=prior['id']).operation_id
++                        previous = intent_ledger.current(op)
++                        if previous is not None and not settled(previous, verified(previous), prior):
++                            return None
++                if legacy_intent is None:
++                    return 'candidate'
++                receipt = verified(legacy_intent)
++                if receipt is None:
++                    return None
++                old_id = receipt.host_receipt.task_id
++                if old_id == candidate_id:
++                    return 'legacy' if receipt.host_receipt.request_identity == packet.request_identity else None
++                prior = next((state for state in states[:-1] if state['id'] == old_id), None)
++                return 'candidate' if settled(legacy_intent, receipt, prior) else None
++            except (KeyError, TypeError, ValueError, IndexError, __import__('sqlite3').Error):
++                return None
++
++    def authenticated_validation_retry(self, packet, intent, task_id):
++        """Authorize only the existing bounded infrastructure retry receipt."""
++        if (intent is None or intent.state != 'REGISTERED'
++                or intent.operation_id != packet.operation_id
++                or intent.packet_fingerprint != packet.fingerprint):
++            return False
++        with self.coordinator.store.connect() as db:
++            row = db.execute('SELECT state FROM tasks WHERE id=?', (task_id,)).fetchone()
++            state = json.loads(row[0]) if row else {}
++            receipt = self._decode_receipt(self._receipt_row(db, intent.operation_id, intent.intent_id))
++            feedback = db.execute(
++                'SELECT result,payload FROM company_repair_validation_feedback '
++                'WHERE operation_id=? AND packet_fingerprint=? AND task_id=?',
++                (intent.operation_id,intent.packet_fingerprint,task_id)).fetchone()
++            failure = json.loads(feedback[1]) if feedback and feedback[0]=='FAIL' else {}
++            return (state.get('status') in {'PAUSED','AWAITING_LIVE_VALIDATION'}
++                    and failure.get('result')=='FAIL' and failure.get('reason') in {
++                        'The selected wrapper release is not installed',
++                        'The installed package differs from the tested assignment baseline.',
++                    } and state.get('live_validation_retry_count') == 1
++                    and state.get('stop_requested') is False and not ordinary_attempts.unsettled(db, task_id)
++                    and state.get('sheet_wrapper_request') == packet.request_identity
++                    and receipt is not None and receipt.task_state == 'PAUSED'
++                    and receipt.packet_fingerprint == packet.fingerprint
++                    and receipt.host_receipt.state == 'REGISTERED'
++                    and receipt.host_receipt.task_id == task_id
++                    and receipt.host_receipt.request_identity == packet.request_identity
++                    and digest({'operation_id':receipt.operation_id,'packet_fingerprint':receipt.packet_fingerprint,
++                                'intent_id':receipt.intent_id,'task_state':receipt.task_state,
++                                'host_receipt':{'state':receipt.host_receipt.state,'task_id':task_id,
++                                                'request_identity':packet.request_identity}})==receipt.receipt_sha256)
+ 
+     def admit_exact_paused(self, *, packet, intent, expected_native_row, expected_assignment):
+         from hashlib import sha256
+@@ -132,6 +233,13 @@
+             # Re-read the exact current task registry under the controller's
+             # lock. A stale/dangling row is a hold, never a replacement.
+             registered_state, registered_key, predecessor = _registration(db, expected_native_row)
++            if packet.candidate_task_id is not None:
++                if (registered_state is None or registered_state.get('id') != packet.candidate_task_id
++                        or registered_state.get('status') != 'AWAITING_LIVE_VALIDATION'
++                        or registered_state.get('stop_requested') is not False
++                        or registered_state.get('inference_session_open')
++                        or ordinary_attempts.unsettled(db, packet.candidate_task_id)):
++                    return HostReceipt('HELD', request)
+             if registered_state is not None:
+                 if (not registered_key or registered_state.get('sheet_wrapper_request') != request
+                         or registered_state.get('status') not in {'PAUSED', 'AWAITING_LIVE_VALIDATION'}):
+@@ -300,6 +408,8 @@
+                 return None
+             if (state.get('status') in {'AWAITING_LIVE_VALIDATION', 'PAUSED'}
+                     and state.get('live_validation_retry_count') == 1):
++                if not self.authenticated_validation_retry(packet, intent, task_id):
++                    return None
+                 if state.get('status') == 'AWAITING_LIVE_VALIDATION':
+                     state['status'] = 'PAUSED'
+                     state['reason'] = PREPARED
+@@ -396,9 +506,107 @@
+             and settings.get(CONTROL, True) is True)
+ 
+ 
++def validation_proof(db):
++    row = db.execute('SELECT value FROM settings WHERE key=?', (VALIDATION_PROOF,)).fetchone()
++    if row is None:
++        return None
++    proof = json.loads(row[0])
++    if (not isinstance(proof, dict) or set(proof) != {'task_id', 'request'}
++            or not re.fullmatch(r'WRAP-[a-f0-9]{10}', proof.get('task_id', ''))
++            or not ordinary_attempts._ordinary_failure_request(proof.get('request'))):
++        raise ValueError('Invalid selected validation proof control.')
++    return proof
++
++
++def validation_enabled(db, task_id, request):
++    proof = validation_proof(db)
++    if proof is not None:
++        return not enabled(db) and proof == {'task_id': task_id, 'request': request}
++    return enabled(db)
++
++
++def arm_validation_proof(coordinator, task_id):
++    """Select exactly one existing offline-ready task while general rotation is paused."""
++    if not isinstance(task_id, str) or not re.fullmatch(r'WRAP-[a-f0-9]{10}', task_id):
++        raise ValueError('A specific offline-ready task ID is required.')
++    store = coordinator.store
++    with coordinator.control_lock, store.connect() as db:
++        db.execute('BEGIN IMMEDIATE')
++        if enabled(db) or coordinator.stop.is_set():
++            raise ValueError('Pause ordinary rotation before selecting a proof scan.')
++        if validation_proof(db) is not None:
++            raise ValueError('A selected proof scan already owns the validation lane.')
++        row = db.execute('SELECT state FROM tasks WHERE id=?', (task_id,)).fetchone()
++        state = json.loads(row[0]) if row else {}
++        request = state.get('sheet_wrapper_request')
++        if (not ordinary_attempts._ordinary_failure_request(request)
++                or state.get('status') != 'AWAITING_LIVE_VALIDATION'
++                or state.get('stop_requested') is not False or state.get('inference_session_open')
++                or ordinary_attempts.unsettled(db, task_id)
++                or registered(db, request) != state):
++            raise ValueError('Selected task is not the exact offline-ready native candidate.')
++        controls = dict(db.execute('SELECT key,value FROM settings WHERE key IN '
++                                  "('queue_enabled','campaign_enabled','autopilot_enabled','pilot_task')"))
++        if (any(json.loads(value) for value in controls.values())
++                or db.execute("SELECT 1 FROM tasks WHERE json_extract(state,'$.status') "
++                              "IN ('RUNNING','PAUSING','QUEUED') LIMIT 1").fetchone()
++                or db.execute("SELECT 1 FROM inference_receipts WHERE status IN "
++                              "('DISPATCHING','UNCERTAIN') LIMIT 1").fetchone()
++                or db.execute("SELECT 1 FROM receipts WHERE result IS NULL LIMIT 1").fetchone()):
++            raise ValueError('Another native task still owns the controller.')
++        store._require_current_repair_revision(state)
++        proof = {'task_id': task_id, 'request': request}
++        db.execute('INSERT INTO settings VALUES (?,?)', (VALIDATION_PROOF, json.dumps(proof)))
++        store._bump_control_generation(db)
++    return {'ok': True, 'selected_task': task_id, 'rotation_paused': True}
++
++
++def _proof_completed(store, db, proof):
++    """Resume only after a terminal clean-scraper receipt for the selected candidate."""
++    from pathlib import Path
++    from job_search_helper.integration_release import _read_json
++    folder = Path(store.base) / proof['task_id']
++    output = folder / 'ordinary-live-validation.json'
++    try:
++        result = _read_json(output)
++        started = _read_json(output.with_suffix('.started.json'))
++        handoff = _read_json(output.with_suffix('.handoff.json'))
++        if (result.get('state') != 'COMPLETED' or started.get('state') != 'STARTED'
++                or result.get('task_id') != proof['task_id']
++                or any(result.get(k) != proof['request'][k] for k in ('company_id','cycle_id','source_revision'))
++                or result.get('handoff_sha256') != digest(handoff)
++                or started.get('handoff_sha256') != digest(handoff)
++                or result.get('changed_files') != handoff.get('changed_files')
++                or result.get('scraper_pid') != started.get('scraper_pid')
++                or result.get('wrapper_version') != handoff.get('wrapper_version')
++                or result.get('release_id') != handoff.get('release_id')
++                or not result.get('wrapper_invocations')
++                or any(call not in handoff.get('expected_calls', []) for call in result['wrapper_invocations'])):
++            return False
++        row = db.execute('SELECT f.result,f.payload,a.host_receipt,a.task_state,a.packet_fingerprint,a.intent_id,a.receipt_sha256 '
++                         'FROM company_repair_validation_feedback f JOIN company_repair_admissions a '
++                         'ON a.operation_id=f.operation_id AND a.packet_fingerprint=f.packet_fingerprint '
++                         'WHERE f.operation_id=? AND f.task_id=?',
++                         (result['operation_id'], proof['task_id'])).fetchone()
++        return (row is not None and row[0] == result.get('result') and row[0] in {'PASS','FAIL'}
++                and row[3] == 'PAUSED'
++                and digest({'operation_id':result['operation_id'],'packet_fingerprint':row[4],
++                            'intent_id':row[5],'task_state':row[3],'host_receipt':json.loads(row[2])})==row[6]
++                and json.loads(row[2]) == {'state':'REGISTERED','task_id':proof['task_id'],
++                                          'request_identity':proof['request']}
++                and all(json.loads(row[1]).get(k) == v for k,v in result.items()))
++    except (KeyError, OSError, ValueError, TypeError, RuntimeError, __import__('sqlite3').Error):
++        return False
++
++
+ def set_enabled(store, value):
+     with store.connect() as db:
+         db.execute('BEGIN IMMEDIATE')
++        proof = validation_proof(db)
++        if value and proof is not None:
++            if not _proof_completed(store, db, proof):
++                raise ValueError('Selected company scan has no matching terminal wrapper readback; rotation remains paused.')
++            db.execute('DELETE FROM settings WHERE key=?', (VALIDATION_PROOF,))
+         db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (CONTROL, json.dumps(value)))
+         scope = os.environ.get(WORKFLOW_SCOPE_ENV)
+         if value and scope in MANAGED_SCOPES:
+--- a/dev/wrapper-coder/tools/sheet_wrapper_supervision.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_supervision.py
+@@ -335,10 +335,12 @@
+     return held
+ 
+ 
+-def _check_waiting(coordinator, project, *, pilot_request=None, ordinary_requests=None, lane='combined'):
++def _check_waiting(coordinator, project, *, pilot_request=None, ordinary_requests=None, lane='combined', only_task_id=None):
+     pending = None
+     ordinary = ordinary_requests is not None
+     for task_id, request in waiting_tasks(coordinator.store):
++        if only_task_id is not None and task_id != only_task_id:
++            continue
+         # Validation owns the already-registered offline-ready task set. Do
+         # not hide those candidates behind the current cycle's engineering
+         # request projection; the controller context below performs the exact

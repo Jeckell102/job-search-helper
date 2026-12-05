@@ -1,0 +1,163 @@
+{
+  "admission": {
+    "intent_id": "2a3149787ac44980a00840b5cc67655b",
+    "operation_id": "3858de415d48f823a5086b4ce075234c26379c39ed662d237ba10cf3a1d417ae",
+    "packet_fingerprint": "8dc541247cb7fcc09951c9c6d00f47e0357b5c600f9398182f2a0b5ca6741b65",
+    "receipt_sha256": "67dff89267f98bc8e2a9662fc8eefc754147edf45b14e60ab7e23051c123bc56",
+    "task_state": "PAUSED"
+  },
+  "completion": {
+    "ats": "Dayforce",
+    "changed_files": {
+      "src/job_search_helper/ats.py": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+      "src/job_search_helper/company_comp_0843.py": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67"
+    },
+    "company_id": "COMP-0843",
+    "completed_at": "2026-12-05T18:19:50.286821+00:00",
+    "count": 0,
+    "cycle_id": "CYC-538C12AFD200",
+    "direct_outcomes": [
+      {
+        "count": 0,
+        "status": "partial",
+        "verified_zero": false
+      }
+    ],
+    "dispatcher_sha256": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+    "handoff_sha256": "3e2909e432292d27d8791a7d38ef156c047a1187a59f9c3e72553dfbc8e176ce",
+    "operation_id": "3858de415d48f823a5086b4ce075234c26379c39ed662d237ba10cf3a1d417ae",
+    "reason": "Admitted wrapper ran but its direct inventory was incomplete; fallback cannot promote it.",
+    "release_id": "REL-13c59c33a44303966c251658",
+    "result": "FAIL",
+    "schema": "ordinary-wrapper-live-validation-v1",
+    "scraper_pid": 3572367,
+    "source_manifest_sha256": "9e1d70503315c0f71686543e9f3e475a780fb9d5cf887bcc03533ddb48263aed",
+    "source_revision": "64a2a46b6d512dc78d686afbfb4b5980b51bee368d05863e218157bb370f7e32",
+    "started_at": "2026-12-05T18:19:43.892737+00:00",
+    "state": "COMPLETED",
+    "status": "partial",
+    "task_id": "WRAP-aaaf30f2f5",
+    "verified_zero": null,
+    "wrapper_invocations": [
+      {
+        "function": "fetch_iteris",
+        "path": "src/job_search_helper/company_comp_0843.py",
+        "sha256": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67"
+      }
+    ],
+    "wrapper_version": "23dffeb2410c975c9fcca161dca0e76b44d62e288bdef69c31a96ce609aba778"
+  },
+  "handoff": {
+    "changed_files": {
+      "src/job_search_helper/ats.py": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+      "src/job_search_helper/company_comp_0843.py": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67"
+    },
+    "company_id": "COMP-0843",
+    "cycle_id": "CYC-538C12AFD200",
+    "expected_calls": [
+      {
+        "function": "fetch_iteris",
+        "path": "src/job_search_helper/company_comp_0843.py",
+        "sha256": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67"
+      }
+    ],
+    "operation_id": "3858de415d48f823a5086b4ce075234c26379c39ed662d237ba10cf3a1d417ae",
+    "release_id": "REL-13c59c33a44303966c251658",
+    "release_manifest_sha256": "64efa626fb0306a9fb3dec64976aa3e8b58b49f3aa56ad4a4a850aaf934487cf",
+    "schema": "ordinary-wrapper-handoff-v1",
+    "source_manifest_sha256": "9e1d70503315c0f71686543e9f3e475a780fb9d5cf887bcc03533ddb48263aed",
+    "source_revision": "64a2a46b6d512dc78d686afbfb4b5980b51bee368d05863e218157bb370f7e32",
+    "task_id": "WRAP-aaaf30f2f5",
+    "wrapper_version": "23dffeb2410c975c9fcca161dca0e76b44d62e288bdef69c31a96ce609aba778"
+  },
+  "native_feedback": {
+    "matches_completion": true,
+    "operation_id": "3858de415d48f823a5086b4ce075234c26379c39ed662d237ba10cf3a1d417ae",
+    "packet_fingerprint": "8dc541247cb7fcc09951c9c6d00f47e0357b5c600f9398182f2a0b5ca6741b65",
+    "result": "FAIL"
+  },
+  "native_task": {
+    "id": "WRAP-aaaf30f2f5",
+    "native_receipts": [
+      [
+        8760,
+        "code_test",
+        1,
+        2
+      ],
+      [
+        8761,
+        "code_edit",
+        1,
+        null
+      ],
+      [
+        8762,
+        "code_create",
+        1,
+        null
+      ],
+      [
+        8763,
+        "code_test",
+        1,
+        0
+      ],
+      [
+        8764,
+        "acceptance_test",
+        1,
+        0
+      ],
+      [
+        8765,
+        "code_diff",
+        1,
+        null
+      ]
+    ],
+    "status": "PAUSED_TEST_FAILURE"
+  },
+  "observed_at": "2026-12-05T18:20:30Z",
+  "predecessor": {
+    "id": "WRAP-9ab8406c30",
+    "offline_rejection": {
+      "original_state_sha256": "fcbcb3c16e37e2f5a238241d214168c0cb33915676a3d2b6b7516645b3240d4c",
+      "reason": "Tested wrapper references a missing provider module: src/job_search_helper/company_comp_0843.py",
+      "successor": "WRAP-aaaf30f2f5",
+      "verification_receipts": [
+        7758,
+        7759,
+        7760
+      ]
+    },
+    "status": "PAUSED_TEST_FAILURE"
+  },
+  "rotation": {
+    "autopilot_enabled": false,
+    "campaign_enabled": false,
+    "pilot_task": null,
+    "queue_enabled": false,
+    "sheet_wrapper_pickup_enabled": true
+  },
+  "selected_proof_removed": true,
+  "start": {
+    "changed_files": {
+      "src/job_search_helper/ats.py": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+      "src/job_search_helper/company_comp_0843.py": "8af87f552d768cb74d30cb6e7e2b9e2f1b1bff721603be1466b5e72b72a0de67"
+    },
+    "company_id": "COMP-0843",
+    "cycle_id": "CYC-538C12AFD200",
+    "dispatcher_sha256": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+    "handoff_sha256": "3e2909e432292d27d8791a7d38ef156c047a1187a59f9c3e72553dfbc8e176ce",
+    "operation_id": "3858de415d48f823a5086b4ce075234c26379c39ed662d237ba10cf3a1d417ae",
+    "release_id": "REL-13c59c33a44303966c251658",
+    "scraper_pid": 3572367,
+    "source_manifest_sha256": "9e1d70503315c0f71686543e9f3e475a780fb9d5cf887bcc03533ddb48263aed",
+    "source_revision": "64a2a46b6d512dc78d686afbfb4b5980b51bee368d05863e218157bb370f7e32",
+    "started_at": "2026-12-05T18:19:43.892737+00:00",
+    "state": "STARTED",
+    "task_id": "WRAP-aaaf30f2f5",
+    "wrapper_version": "23dffeb2410c975c9fcca161dca0e76b44d62e288bdef69c31a96ce609aba778"
+  }
+}
