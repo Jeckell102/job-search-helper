@@ -1,0 +1,85 @@
+diff --git a/inference_control_store.py b/inference_control_store.py
+--- a/inference_control_store.py
++++ b/inference_control_store.py
+@@ -99,6 +99,33 @@
+                                                      json.dumps(backend_generation, sort_keys=True) if backend_generation else None))
+         return {'start': True, **self.status(request_id)}
+ 
++    def record_prestart_failure(self, request_id, fingerprint, owner_generation, *, reason):
++        """Record failure before begin, never overwrite an existing reservation.
++
++        No model response, usage, or execution identity is invented.  The
++        terminal tombstone also prevents a delayed duplicate from starting.
++        The operator-only reason is reserved for reviewed historical evidence.
++        """
++        self._validate(request_id, fingerprint, owner_generation)
++        if reason not in {'backend_generation_timeout', 'operator_verified_prestart_timeout'}:
++            raise ValueError('Unknown prestart failure reason.')
++        with self._connect() as db:
++            db.execute('BEGIN IMMEDIATE')
++            current = self.status(request_id, _db=db)
++            if current is not None:
++                if (current['fingerprint'], current['owner_generation']) != (fingerprint, owner_generation):
++                    raise ValueError('Inference control does not own this request.')
++                return current
++            now = self.now()
++            db.execute("""CREATE TABLE IF NOT EXISTS wrapper_prestart_failures (
++                request_id TEXT PRIMARY KEY, reason TEXT NOT NULL, recorded REAL NOT NULL)""")
++            db.execute("""INSERT INTO wrapper_inference_control
++                (request_id,fingerprint,owner_generation,status,created,updated)
++                VALUES (?,?,?,'FAILED',?,?)""",
++                (request_id,fingerprint,owner_generation,now,now))
++            db.execute('INSERT INTO wrapper_prestart_failures VALUES (?,?,?)',(request_id,reason,now))
++            return self.status(request_id, _db=db)
++
+     def lane_blocked(self):
+         """Whether a retained wrapper turn makes another Jetson turn unsafe."""
+         with self._connect() as db:
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -37,8 +37,14 @@
+ MODEL_IDS=VISIBLE_MODEL_IDS+tuple(PROFILES)+tuple(LEGACY_ALIASES)
+ 
+ def ollama_generation():
+-    result=subprocess.run(['systemctl','show','ollama.service','-p','MainPID','-p','ExecMainStartTimestampMonotonic','--value'],
+-                          capture_output=True,text=True,timeout=3,check=True)
++    # A transient system bus response delay must not lose a wrapper's
++    # pre-reservation request. Retry only this read-only generation check.
++    try:
++        result=subprocess.run(['systemctl','show','ollama.service','-p','MainPID','-p','ExecMainStartTimestampMonotonic','--value'],
++                              capture_output=True,text=True,timeout=3,check=True)
++    except subprocess.TimeoutExpired:
++        result=subprocess.run(['systemctl','show','ollama.service','-p','MainPID','-p','ExecMainStartTimestampMonotonic','--value'],
++                              capture_output=True,text=True,timeout=6,check=True)
+     values=result.stdout.splitlines()
+     if len(values)!=2: raise ValueError('Ollama generation is unavailable.')
+     pid, started=(int(value) for value in values)
+diff --git a/wrapper_inference.py b/wrapper_inference.py
+--- a/wrapper_inference.py
++++ b/wrapper_inference.py
+@@ -1,6 +1,7 @@
+ """One authenticated inference turn; no task storage or tool execution on Jetson."""
+ import hashlib
+ import json
++import subprocess
+ import time
+ 
+ from context_budget import estimate_context, require_output_room
+@@ -48,8 +49,15 @@
+             raise ValueError('Inference request fingerprint does not match payload.')
+         if backend_generation is None:
+             raise ValueError('Inference backend generation is unavailable.')
++        try:
++            generation = backend_generation()
++        except subprocess.TimeoutExpired:
++            failure = control_store.record_prestart_failure(
++                data['request_id'], data['request_fingerprint'], data['owner_generation'],
++                reason='backend_generation_timeout')
++            return {'control': public_receipt(failure)}
+         control = control_store.begin(data['request_id'], data['request_fingerprint'], data['owner_generation'],
+-                                      backend_generation=backend_generation())
++                                      backend_generation=generation)
+         if not control['start']:
+             return {'control': public_receipt(control)}
+     try:

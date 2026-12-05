@@ -1,0 +1,3384 @@
+diff --git a/dev/wrapper-coder/tools/coordinator.py b/dev/wrapper-coder/tools/coordinator.py
+--- a/dev/wrapper-coder/tools/coordinator.py
++++ b/dev/wrapper-coder/tools/coordinator.py
+@@ -500,6 +500,11 @@
+ 
+     def command(self, data):
+         action = data.get('action')
++        if action == 'sheet-renesas-reviewed-correction':
++            if set(data) != {'action','task_id'}:
++                raise ValueError('Select the exact safety-paused Renesas task.')
++            from renesas_reviewed_correction import prepare
++            return prepare(self, data['task_id'])
+         if action == 'sheet-iteris-reviewed-correction':
+             if set(data) != {'action','task_id'}:
+                 raise ValueError('Select the exact rejected Iteris task.')
+@@ -1047,7 +1052,7 @@
+                 reason='Current source passed both editable and immutable offline tests. Live validation and delivery remain.')
+         elif drift:
+             self.store.publish_result(task_id, state, status='PAUSED_FILES_CHANGED', reason=drift)
+-        elif (ordinary and not latest.get('iteris_reviewed_correction') and diff_valid and diff.get('source_manifest_sha256') == manifest_digest(verification_inputs[0])
++        elif (ordinary and not latest.get('iteris_reviewed_correction') and not latest.get('renesas_reviewed_correction') and diff_valid and diff.get('source_manifest_sha256') == manifest_digest(verification_inputs[0])
+               and self.return_sheet_test_failure(
+                   state, latest, test_receipt, acceptance_receipt, diff_receipt,
+                   changed_source=changed, candidate_manifest=verification_inputs[0])):
+@@ -1166,6 +1171,9 @@
+         if state.get('ordinary_wrapper_successor_approval') and state['phase'] in ('inspect', 'implement'):
+             from supermicro_reviewed_pair import run as reviewed_pair_run
+             reviewed_pair_run(self, state)
++        elif state.get('renesas_reviewed_correction') and state['phase'] in ('inspect','implement'):
++            from renesas_reviewed_correction import run as correction_run
++            correction_run(self,state)
+         elif state.get('iteris_reviewed_correction') and state['phase'] in ('inspect','implement'):
+             from iteris_reviewed_correction import run as correction_run
+             correction_run(self,state)
+diff --git a/dev/wrapper-coder/tools/coordinator_store.py b/dev/wrapper-coder/tools/coordinator_store.py
+--- a/dev/wrapper-coder/tools/coordinator_store.py
++++ b/dev/wrapper-coder/tools/coordinator_store.py
+@@ -1444,7 +1444,8 @@
+                 from sheet_wrapper_pickup import AUTOMATIC_START, automatic_start_allowed, enabled
+                 request = AUTOMATIC_START.get()
+                 from iteris_reviewed_correction import selected_activation
+-                if not (pilot and selected_activation(db, state)) and (
++                from renesas_reviewed_correction import selected_activation as renesas_selected
++                if not (pilot and (selected_activation(db, state) or renesas_selected(db,state))) and (
+                         not enabled(db) or (request is not None and not automatic_start_allowed(db, state, request))):
+                     raise ValueError('Sheet wrapper pickup paused or this request has already been handled.')
+             self._require_current_identity(db, state)
+@@ -1846,7 +1847,7 @@
+                 raise ValueError('Continuation parent is immutable.')
+             validate_bound_identity(state)
+             protected = {'integration', 'integration_identity', 'integration_identity_digest', 'worker_assignment', 'worker_assignment_digest', 'identity_binding_digest', 'evidence_requirements_digest', 'edit_scope', 'acceptance_bundle', 'acceptance_baseline_manifest', 'assignment_baseline', 'evidence_epoch', 'objective', 'tests', 'campaign_manifest_digest', 'campaign_id', 'campaign_company_id', 'retry_of', 'held_repair_key', 'repair_provenance', 'continuation_authorization_id', 'sheet_wrapper_request'}
+-            protected.update({'staged_pipeline', 'ordinary_wrapper_successor_approval','starship_reviewed_route','iteris_reviewed_correction'})
++            protected.update({'staged_pipeline', 'ordinary_wrapper_successor_approval','starship_reviewed_route','iteris_reviewed_correction','renesas_reviewed_correction'})
+             if any(key in fields and fields[key] != state.get(key) for key in protected):
+                 raise ValueError('Immutable assignment identity cannot be changed.')
+             if state.get('staged_pipeline') and 'manifest' in fields and fields['manifest'] != state.get('manifest'):
+diff --git a/dev/wrapper-coder/tools/host_server.py b/dev/wrapper-coder/tools/host_server.py
+--- a/dev/wrapper-coder/tools/host_server.py
++++ b/dev/wrapper-coder/tools/host_server.py
+@@ -230,6 +230,19 @@
+         return None
+ 
+ 
++def _native_assignment_failure(item, task, current_cycle, request):
++    """Use the verified producer evidence for a current native assignment."""
++    from job_search_helper.ats import validate_outcome_failure
++    if current_cycle:
++        return validate_outcome_failure(item.get('outcome_failure'))
++    frozen = task.get('ordinary_failure_evidence')
++    if (isinstance(frozen, dict)
++            and frozen.get('category') == request.get('category')
++            and frozen.get('evidence_code') == request.get('evidence_code')):
++        return frozen
++    return None
++
++
+ def native_validation_context(coordinator, task_id, request):
+     """Build one exact native read/validate context for the waiting task.
+ 
+@@ -334,12 +347,10 @@
+     assignment_row = {**facts, 'company': first.company['Company'],
+                       'ats_source': canonical_company_fact(first.company)['ats_source'],
+                       'official_careers_url': canonical_company_fact(first.company)['official_careers_url']}
+-    frozen_failure = task.get('ordinary_failure_evidence')
+-    if (first.company.get('Active Cycle ID') != request['cycle_id']
+-            and isinstance(frozen_failure, dict)
+-            and frozen_failure.get('category') == request.get('category')
+-            and frozen_failure.get('evidence_code') == request.get('evidence_code')):
+-        assignment_row['observed_failure'] = frozen_failure
++    failure = _native_assignment_failure(first.item, task,
++                                         first.company.get('Active Cycle ID') == request['cycle_id'], request)
++    if failure is not None:
++        assignment_row['observed_failure'] = failure
+     assignment = integration(assignment_row)
+     if not isinstance(assignment, dict):
+         return None
+@@ -434,6 +445,9 @@
+         if any(not (repo / path).is_file() for path in changed):
+             raise ValueError('The admitted wrapper source bytes are missing.')
+         verified_edits = []
++        if task_now.get('renesas_reviewed_correction'):
++            from renesas_reviewed_correction import verify_terminal
++            verified_edits = verify_terminal(coordinator.store,task_now,repo,before,after,changed)
+         if task_now.get('iteris_reviewed_correction'):
+             from iteris_reviewed_correction import verify_terminal
+             verified_edits = verify_terminal(coordinator.store,task_now,repo,before,after,changed)
+diff --git a/dev/wrapper-coder/tools/renesas_reviewed_correction.py b/dev/wrapper-coder/tools/renesas_reviewed_correction.py
+new file mode 100644
+--- /dev/null
++++ b/dev/wrapper-coder/tools/renesas_reviewed_correction.py
+@@ -0,0 +1,252 @@
++"""One reviewed operator correction; native task, immutable tests, no model."""
++from contextvars import ContextVar
++from hashlib import sha256
++import json
++from pathlib import Path
++import sqlite3
++
++import coding_tools as code
++from coordinator_acceptance import digest, validate_scope
++from coordinator_baseline import files
++from coordinator_identity import validate_bound_identity, worker_assignment
++from coordinator_store import task_state_digest
++from coordinator_workspace import BATCH_SOURCE_OVERRIDE, workspace
++from job_search_helper import ordinary_wrapper_attempts as attempts
++from job_search_helper.company_repair_escalation import SCHEMA, _digest
++
++FLAG='renesas_reviewed_correction'
++PREDECESSOR='WRAP-3d2584141f'
++PARSER='src/job_search_helper/ats.py'
++PROVIDER='src/job_search_helper/company_comp_0730.py'
++TEST='tests/test_renesas_wrapper.py'
++BEFORE='9585d1b581904ce116b27a22116252d78a81eb90f2226fc9e993f40393033b22'
++AFTER='649e39244a55abfa099aef66313dd2df73319132965a3186a9d8a50f49b47c33'
++PROVIDER_BEFORE='b99449ff732b69660960693b8f02532d839a49ad46f834a17419f347bf03a349'
++PROVIDER_SHA='cd9feb3ea0598e2e5c32db38cfadc7ad370cf1077bf1dc3f24b38d439806ef1e'
++TEST_SHA='f559b2601c3d2cceb947c24d38dcd9c1ec55cc073ede7eb668a6216d1beccc31'
++OLD="    if careers_url == 'https://careers.wabtec.com/jobs':"
++NEW="""    if company_id == 'COMP-0730' and company == 'Renesas Electronics' and careers_url == 'https://jobs.renesas.com/jobs' and ats == 'Official careers':
++        from .company_comp_0730 import fetch_renesas
++        return fetch_renesas(careers_url, company_id, company, discovery_transport or transport)
++"""+OLD
++BASE=Path(__file__).resolve().parent/'reviewed-ordinary-cases/renesas'
++SELECTED=ContextVar('renesas_reviewed_correction_selection',default=None)
++
++def require(value,message):
++    if not value: raise ValueError(message)
++
++def payloads():
++    provider=(BASE/'wrapper.py').read_bytes()
++    before_provider=(BASE/'rejected-wrapper.py').read_bytes()
++    test=(BASE/'test_renesas_wrapper.py').read_bytes()
++    require(sha256(provider).hexdigest()==PROVIDER_SHA and sha256(before_provider).hexdigest()==PROVIDER_BEFORE
++            and sha256(test).hexdigest()==TEST_SHA,'Reviewed Renesas correction or fixture changed.')
++    return [
++        ('code_edit',{'path':PARSER,'sha256':BEFORE,'old':OLD,'new':NEW},AFTER),
++        ('code_edit',{'path':PROVIDER,'sha256':PROVIDER_BEFORE,'old':before_provider.decode(),'new':provider.decode()},PROVIDER_SHA),
++    ]
++
++def binding(request):
++    return {'schema':'renesas-reviewed-offline-correction-v1','predecessor':PREDECESSOR,
++            'request_sha256':digest(request),'before':BEFORE,'after':AFTER,
++            'provider_before':PROVIDER_BEFORE,'provider_sha256':PROVIDER_SHA,'test_sha256':TEST_SHA}
++
++def idle(db):
++    from sheet_wrapper_pickup import enabled,validation_proof
++    flags=dict(db.execute("SELECT key,value FROM settings WHERE key IN "
++                         "('queue_enabled','campaign_enabled','autopilot_enabled','pilot_task')"))
++    return (not enabled(db) and validation_proof(db) is None
++            and not any(json.loads(v) for v in flags.values())
++            and not db.execute("SELECT 1 FROM tasks WHERE json_extract(state,'$.status') IN ('RUNNING','QUEUED','PAUSING') LIMIT 1").fetchone()
++            and not db.execute("SELECT 1 FROM inference_receipts WHERE status IN ('DISPATCHING','UNCERTAIN') LIMIT 1").fetchone()
++            and not db.execute("SELECT 1 FROM receipts WHERE result IS NULL LIMIT 1").fetchone())
++
++def selected_activation(db,state):
++    from sheet_wrapper_pickup import registered
++    request=state.get('sheet_wrapper_request')
++    return (SELECTED.get()==state.get('id') and isinstance(request,dict)
++            and state.get(FLAG)==binding(request)
++            and state.get('status')=='PAUSED' and state.get('activated_at') is None
++            and idle(db) and registered(db,request)==state)
++
++def prepare(coordinator,task_id):
++    from sheet_wrapper_pickup import integration, registered
++    from sheet_wrapper_rows import read_engineering_requests
++    from sheet_wrapper_baseline import sheet_wrapper_source
++    from job_search_helper.installed_wrapper_validation import candidate_execution_witness
++    from job_search_helper import cli, integration_release as release
++    store=coordinator.store; project=cli.PROJECT_ROOT
++    require(task_id==PREDECESSOR,'Only the exact intentionally paused Renesas attempt is eligible.')
++    payloads()
++    with coordinator.control_lock:
++        original=store.get(task_id)
++        request=(original or {}).get('sheet_wrapper_request')
++        require(isinstance(request,dict) and request.get('company_id')=='COMP-0730'
++                and request.get('cycle_id')=='CYC-E9311C6A8191'
++                and original.get('status')=='PAUSED' and original.get('stop_requested') is True
++                and original.get('reason')=='Sheet wrapper pickup paused by operator.'
++                and original.get('inference_session_open') is False,
++                'The exact safety-paused predecessor changed.')
++        failed=store.get('WRAP-d843a65bd6')
++        require(failed.get('status')=='PAUSED_TEST_FAILURE' and failed.get('sheet_wrapper_request')==request,
++                'Prior terminal candidate rejection changed.')
++        terminal=release._read_json(store.base/'WRAP-d843a65bd6'/'ordinary-live-validation.json')
++        require(terminal.get('result')=='FAIL' and terminal.get('state')=='COMPLETED'
++                and terminal.get('release_id')=='REL-b9c81ab865b9a396c33e8f2a'
++                and terminal.get('wrapper_invocations')==[] and terminal.get('task_id')=='WRAP-d843a65bd6',
++                'Prior terminal rejection evidence changed.')
++        require(release.assert_release_settled(project/'.state')['release_id']=='REL-cbcfe85c9f3c1e8e56c57cc6',
++                'Expected restored runtime not current.')
++        rows=read_engineering_requests([request])
++        require(len(rows)==1,'The exact Renesas marker is no longer current.')
++        row=rows[0];identity=integration(row)
++        require((identity['company_id'],identity['company'],identity['configured_url'])==(
++            'COMP-0730','Renesas Electronics','https://jobs.renesas.com/jobs')
++            and set(identity['source_targets'])=={PARSER,PROVIDER} and TEST in identity['tests'],
++            'Renesas reviewed source identity changed.')
++        store._require_current_repair_revision(original)
++        before=(project/PARSER).read_bytes();before_provider=(project/PROVIDER).read_bytes()
++        require(sha256(before).hexdigest()==BEFORE and sha256(before_provider).hexdigest()==PROVIDER_BEFORE,
++                'Restored source preimage differs.')
++        require(before.decode().count(OLD)==1,'Exact Renesas dispatch anchor differs.')
++        after=before.decode().replace(OLD,NEW).encode()
++        require(sha256(after).hexdigest()==AFTER,'Reviewed dispatch bytes differ.')
++        expected=candidate_execution_witness(project,{'source_bytes':{PARSER:after,PROVIDER:(BASE/'wrapper.py').read_bytes()}})
++        require(expected==[{'path':PROVIDER,'function':'fetch_renesas','sha256':PROVIDER_SHA}],
++                'Reviewed source lacks exact executable wrapper.')
++        with sheet_wrapper_source(project,store.base,tests=identity['tests'],
++                reviewed_inputs={TEST:(BASE/'test_renesas_wrapper.py',TEST_SHA)}) as snapshot:
++            token=BATCH_SOURCE_OVERRIDE.set(snapshot)
++            code_token=code.WORKSPACE.set(snapshot)
++            try:
++                spec=coordinator.assignment({'mode':'develop','max_sessions':1,'integration':identity,
++                                             'objective':worker_assignment(identity)})
++                state=store.new_state(**spec)
++                scope=sorted([PARSER,PROVIDER])
++                state.update(isolated_workspace=True,status='PAUSED',reason='Reviewed Renesas correction prepared.',
++                    edit_scope={'paths':scope,'version':1,'digest':digest(scope),'history':[]},
++                    sheet_wrapper_request=request,ordinary_wrapper_predecessor=task_id,
++                    ordinary_failure_evidence=row['observed_failure'],**{FLAG:binding(request)})
++                base=state['assignment_baseline']['manifest']
++                require(base.get(PARSER)==BEFORE and base.get(PROVIDER)==PROVIDER_BEFORE and base.get(TEST)==TEST_SHA,
++                        'Reviewed native source preimage changed.')
++                with workspace(store,state,create=True): pass
++                with store.connect() as db:
++                    db.execute('BEGIN IMMEDIATE')
++                    require(idle(db) and not coordinator.stop.is_set()
++                            and registered(db,request)==original and not attempts.unsettled(db,task_id),
++                            'The selected owner or idle controls changed.')
++                    lineage,key=attempts._lineage(db,request)
++                    require([x['id'] for x in lineage]==['WRAP-75aac1471b','WRAP-d843a65bd6',PREDECESSOR]
++                            and lineage[-1]==original,'Renesas registry lineage changed.')
++                    operation=_digest({'schema':SCHEMA,'validation_candidate':task_id,'lineage':[
++                        request['company_id'],request['source_revision'],request['failure_fingerprint']]})
++                    ledger=store.base/'company-repair-intents.sqlite3'
++                    if ledger.exists():
++                        from contextlib import closing
++                        with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro',uri=True)) as intents:
++                            require(not intents.execute('SELECT 1 FROM intents WHERE operation_id=?',(operation,)).fetchone(),
++                                    'Safety-paused candidate already owns an admission intent.')
++                    require(not db.execute("SELECT 1 FROM company_repair_admissions WHERE json_extract(host_receipt,'$.task_id')=?",(task_id,)).fetchone(),
++                            'Safety-paused task already has admission evidence.')
++                    state['ordinary_wrapper_attempt']=len(lineage)+1
++                    store._require_current_repair_revision(state)
++                    # Preserve all three predecessor task rows exactly. Only the reviewed,
++                    # materially different exact candidate gets one new native registration.
++                    db.execute('INSERT INTO tasks VALUES (?,?)',(state['id'],json.dumps(state)))
++                    db.execute('INSERT INTO settings VALUES (?,?)',(key,json.dumps(state['id'])))
++                    store._bump_control_generation(db)
++                selection=SELECTED.set(state['id'])
++                try:
++                    result=coordinator.command({'action':'pilot-start','id':state['id']})
++                finally:
++                    SELECTED.reset(selection)
++                return {'ok':True,'task_id':state['id'],'predecessor':task_id,'status':result['state']['status']}
++            finally:
++                code.WORKSPACE.reset(code_token)
++                BATCH_SOURCE_OVERRIDE.reset(token)
++
++def authority(store,state):
++    request=state.get('sheet_wrapper_request')
++    require(isinstance(request,dict) and state.get(FLAG)==binding(request)
++            and state.get('ordinary_wrapper_predecessor')==PREDECESSOR
++            and state.get('isolated_workspace') is True and not state.get('campaign_id')
++            and not state.get('stop_requested')
++            and not state.get('inference_session_open') and not store.inference_receipts(state['id']),
++            'Reviewed Renesas owner binding changed.')
++    validate_bound_identity(state)
++    require(set(validate_scope(state)['paths'])=={PARSER,PROVIDER},'Renesas source scope changed.')
++    store._require_current_repair_revision(state)
++
++def expected_prefix(store,state,receipts):
++    authority(store,state)
++    edits=[r for r in receipts if r['name'] in ('code_edit','code_create')]
++    plan=payloads()
++    require(len(edits)<=len(plan),'Unexpected reviewed edit receipts.')
++    current=dict(state['assignment_baseline']['manifest'])
++    for receipt,(name,args,after) in zip(edits,plan):
++        result=receipt.get('result') or {}
++        require(receipt['name']==name and receipt['phase']=='implement' and receipt['arguments']==args
++                and result.get('ok') is True and (result.get('result') or {}).get('sha256')==after,
++                'Reviewed native edit receipt changed.')
++        current[args['path']]=after
++    return current,edits
++
++def run(worker,state):
++    store=worker.store
++    try:
++        current,edits=expected_prefix(store,state,store.receipts(state['id']))
++        require(current==state['manifest']==files(code.root()),'Reviewed workspace drift.')
++        if state['phase']=='inspect':
++            require(not edits,'Unexpected prior edits.')
++            return store.publish_result(state['id'],state,status='QUEUED',phase='implement',reason='Apply exact reviewed Renesas correction.')
++        for name,args,_ in payloads()[len(edits):]:
++            if worker.paused(state['id']): return
++            result=worker.execute(store.result_snapshot(state['id']),name,args,{name})
++            require(result.get('ok') is True,'Reviewed native edit denied.')
++        current,edits=expected_prefix(store,store.get(state['id']),store.receipts(state['id']))
++        require(current==files(code.root())==store.get(state['id'])['manifest'] and len(edits)==2,
++                'Reviewed correction bytes changed.')
++        return store.publish_result(state['id'],store.result_snapshot(state['id']),status='QUEUED',phase='verify',
++                                    reason='Run exact native immutable Renesas tests.')
++    except (ValueError,KeyError,TypeError,OSError) as exc:
++        return store.publish_result(state['id'],store.result_snapshot(state['id']),status='PAUSED_RECOVERY',reason='Reviewed Renesas correction held: '+str(exc)[:180])
++
++def verify_chain(store,state,receipts,before,after,changed):
++    current,edits=expected_prefix(store,state,store.receipts(state['id']))
++    require(len(edits)==2 and set(changed)=={PARSER,PROVIDER} and current==after
++            and before==state['assignment_baseline']['manifest']
++            and [r for r in receipts if r['name'] in ('code_edit','code_create')]==edits,
++            'Reviewed Renesas provenance differs from frozen receipts.')
++    return [{'tool_receipt_id':r['id'],'arguments_sha256':r['signature'],'host_owned_reviewed_route':FLAG} for r in edits]
++
++
++
++def verify_terminal(store,state,repo,before,after,changed):
++    import coordinator_acceptance as acceptance
++    from coordinator_evidence import manifest_digest
++    from sheet_wrapper_feedback import test_diagnostic
++    bundle=acceptance.validate_bundle(store,state)
++    scope=acceptance.validate_scope(state)
++    require(files(repo)==after and acceptance.files(repo)==bundle['manifest'],
++            'Reviewed Renesas source or immutable test bytes changed.')
++    receipts=store.receipts(state['id'])
++    observations=receipts[-3:]
++    require([(r['phase'],r['name']) for r in observations]==[
++        ('verify','code_test'),('verify','acceptance_test'),('verify','code_diff')],
++        'Reviewed Renesas terminal offline receipts missing.')
++    tested,frozen,diff=observations
++    proof=(frozen['result'] or {}).get('result',{})
++    current=manifest_digest(after)
++    require(tested['arguments']=={'paths':' '.join(state['tests'])}
++        and all((test_diagnostic(r,state['tests']) or {}).get('exit_code')==0 for r in observations[:2])
++        and tested['result'].get('source_unchanged_during_test') is True
++        and tested['result'].get('source_manifest_sha256')==current
++        and proof.get('source_manifest_digest')==acceptance.digest(acceptance.files(repo,('src',),False))
++        and proof.get('acceptance_bundle_digest')==bundle['digest']
++        and (proof.get('edit_scope_version'),proof.get('edit_scope_digest'))==(scope['version'],scope['digest'])
++        and diff['result'].get('ok') is True
++        and diff['result'].get('source_unchanged_during_diff') is True
++        and diff['result'].get('source_manifest_sha256')==current,
++        'Reviewed Renesas terminal offline evidence does not match candidate bytes.')
++    return verify_chain(store,state,receipts[:-3],before,after,changed)
+diff --git a/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/rejected-wrapper.py b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/rejected-wrapper.py
+new file mode 100644
+--- /dev/null
++++ b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/rejected-wrapper.py
+@@ -0,0 +1,14 @@
++from .ats import fetch_ats
++from .attrax import fetch_attrax
++
++def fetch_renesas(url, company_id, company, transport=None):
++    if company_id != "COMP-0730":
++        return Inventory("unsupported", reason="Renesas adapter requires COMP-0730.", source_url=url)
++    
++    # Renesas uses Attrax but has a verified public listing gap
++    # Fall back to ATS for verified postings
++    result = fetch_attrax(url, company_id, company, transport)
++    if result.reason == "attrax_verified_public_listing_gap":
++        result = fetch_ats(url, company_id, company, transport)
++    
++    return result
+diff --git a/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/test_renesas_wrapper.py b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/test_renesas_wrapper.py
+new file mode 100644
+--- /dev/null
++++ b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/test_renesas_wrapper.py
+@@ -0,0 +1,68 @@
++import json
++import socket
++from pathlib import Path
++import pytest
++from job_search_helper.ats import HTTPResponse,fetch_inventory
++from job_search_helper.company_comp_0730 import SOURCE, fetch_renesas
++
++@pytest.fixture(autouse=True)
++def no_network(monkeypatch):
++    from job_search_helper import ats, company_comp_0730
++    assert Path(ats.__file__).resolve().parent == Path(company_comp_0730.__file__).resolve().parent
++    assert Path(ats.__file__).resolve().parent == Path.cwd().resolve() / 'src/job_search_helper'
++    def denied(*args, **kwargs):
++        raise AssertionError('Fixture attempted network access')
++    monkeypatch.setattr(socket,'socket',denied)
++    monkeypatch.setattr(socket,'getaddrinfo',denied)
++
++CID='COMP-0730'; NAME='Renesas Electronics'
++def job(n):return SOURCE.removesuffix('/jobs')+f'/job/role-jid-{n}'
++def html_listing(total, ids):
++    return f'<html><head><title>Jobs | Renesas</title><link rel="canonical" href="{SOURCE}"><script src="/attrax/app.js"></script></head><body>{total} result(s)'+''.join(f'<a href="{job(n)}">Role</a>' for n in ids)+'</body></html>'
++def html_detail(n, employer='Renesas'):
++    d={'@type':'JobPosting','url':job(n),'title':'Engineer','description':'Test complete role description. '*10,
++       'hiringOrganization':{'name':employer},'jobLocation':{'address':{'addressLocality':'Austin','addressCountry':'US'}}}
++    return '<link rel="canonical" href="'+job(n)+'"><script type="application/ld+json">'+json.dumps(d)+'</script>'
++class Public:
++    def __init__(self, mode='ok'):self.mode=mode;self.calls=[];self.listings=0
++    def get(self,url):
++        self.calls.append(url)
++        if url.startswith(SOURCE+'?'):
++            self.listings+=1
++            if self.mode=='zero':return HTTPResponse(200,html_listing(0,[]).encode())
++            if self.mode=='bad_source':return HTTPResponse(200,html_listing(49,range(1,49)).replace('Jobs | Renesas','Other').encode())
++            if 'page=1&' in url:
++                ids=range(1,49)
++                if self.mode=='drift' and self.listings>2:ids=range(2,50)
++            else:ids=[49] if self.mode!='repeat' else [1]
++            return HTTPResponse(200,html_listing(49,ids).encode())
++        n=int(url.rsplit('-',1)[1])
++        if self.mode=='denied' and n==1:return HTTPResponse(403,b'denied')
++        return HTTPResponse(200,html_detail(n,'Foreign employer' if self.mode=='foreign' and n==1 else 'Renesas').encode())
++
++def test_exact_normal_dispatch_complete_multi_page():
++    c=Public()
++    inv=fetch_inventory('Official careers',SOURCE,CID,NAME,discovery_transport=c)
++    assert inv.status=='complete',inv.reason
++    assert {x['posting_id'] for x in inv.jobs}=={str(n) for n in range(1,50)}
++    assert len(inv.jobs)==49 and all(x['company_id']==CID and x['description'] and x['location'] for x in inv.jobs)
++    assert c.listings==4
++
++def test_repeated_pagination_or_membership_change_is_partial():
++    for mode in ('repeat','drift'):
++        assert fetch_renesas(SOURCE,CID,NAME,Public(mode)).status=='partial'
++
++def test_foreign_detail_and_access_denial_are_not_complete():
++    assert fetch_renesas(SOURCE,CID,NAME,Public('foreign')).status=='partial'
++    assert fetch_renesas(SOURCE,CID,NAME,Public('denied')).status=='blocked'
++
++def test_wrong_company_or_source_is_not_fetched():
++    c=Public()
++    assert fetch_renesas(SOURCE,'COMP-9999',NAME,c).status=='unsupported'
++    assert fetch_renesas('https://example.com/jobs',CID,NAME,c).status=='unsupported'
++    assert c.calls==[]
++
++
++def test_unproven_zero_or_wrong_listing_identity_is_partial():
++    for mode in ('zero','bad_source'):
++        assert fetch_renesas(SOURCE,CID,NAME,Public(mode)).status=='partial'
+diff --git a/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/wrapper.py b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/wrapper.py
+new file mode 100644
+--- /dev/null
++++ b/dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/wrapper.py
+@@ -0,0 +1,163 @@
++"""Exact Renesas public Attrax board; stable listing identity and scoped details."""
++from concurrent.futures import ThreadPoolExecutor
++from html.parser import HTMLParser
++import json
++import re
++import time
++from urllib.parse import urljoin, urlsplit
++
++from .ats import FetchError, Inventory, _base, _challenge, text
++from .attrax import _Links
++from .discovery import CareersTransport
++
++SOURCE = 'https://jobs.renesas.com/jobs'
++HOST = 'jobs.renesas.com'
++ATS = 'SmartRecruiters Attrax'
++PAGE_SIZE = 48
++MAX_PAGES = 100
++
++
++def _identity(value):
++    if not isinstance(value, str):
++        return None
++    url = urljoin(SOURCE, value)
++    p = urlsplit(url)
++    match = re.fullmatch(r'/job/[^/]+-jid-([0-9]+)', p.path)
++    if p.scheme != 'https' or p.netloc != HOST or p.query or p.fragment or not match:
++        return None
++    return match[1], url
++
++
++def _get(client, url):
++    response = client.get(url)
++    if response.status in (401, 403, 429) or _challenge(response, expect_html=True):
++        raise FetchError('blocked', 'Renesas public source requires manual access review.')
++    if response.status != 200:
++        raise FetchError('partial', 'Renesas public source was unavailable.')
++    return response.body.decode('utf-8', 'replace')
++
++
++def _listing(client, deadline):
++    seen = {}
++    expected = None
++    for page in range(1, MAX_PAGES + 1):
++        if time.monotonic() >= deadline:
++            raise FetchError("partial", "Renesas bounded inventory time limit reached.")
++        page_url = f'{SOURCE}?page={page}&size={PAGE_SIZE}'
++        body = _get(client, page_url)
++        markup = _Markup()
++        markup.feed(body)
++        if (markup.canonical not in ({SOURCE}, {page_url})
++                or not re.search(r'<title[^>]*>[^<]*renesas',body,re.I)
++                or not re.search(r'\battrax\b',body,re.I)):
++            raise FetchError('partial','Renesas listing source identity could not be verified.')
++        counts = {int(v) for v in re.findall(r'\b([0-9]{1,5})\s+result\(s\)', body, re.I)}
++        if len(counts) != 1:
++            raise FetchError('partial', 'Renesas listing count is missing or inconsistent.')
++        total = next(iter(counts))
++        if not 0 < total <= PAGE_SIZE * MAX_PAGES:
++            raise FetchError('partial','Renesas published count is not a verified positive inventory.')
++        if expected is None:
++            expected = total
++        if total != expected:
++            raise FetchError('partial', 'Renesas listing count changed.')
++        parser = _Links()
++        parser.feed(body)
++        current = {}
++        for href, _ in parser.links:
++            identity = _identity(href)
++            if not identity:
++                continue
++            key, url = identity
++            if key in current and current[key] != url:
++                raise FetchError('partial', 'Renesas listing has conflicting posting URLs.')
++            current[key] = url
++        remaining = expected - len(seen)
++        if len(current) != min(PAGE_SIZE, remaining) or set(current) & set(seen):
++            raise FetchError('partial', 'Renesas page membership does not match the published total.')
++        seen.update(current)
++        if len(seen) == expected:
++            return seen
++    raise FetchError('partial', 'Renesas listing exceeds the bounded traversal.')
++
++
++class _Markup(HTMLParser):
++    def __init__(self):
++        super().__init__()
++        self.parts = None
++        self.documents = []
++        self.canonical = set()
++
++    def handle_starttag(self, tag, attrs):
++        attrs = dict(attrs)
++        if tag == 'script' and attrs.get('type') == 'application/ld+json':
++            self.parts = []
++        if tag == 'link' and 'canonical' in (attrs.get('rel') or '').lower().split():
++            self.canonical.add(attrs.get('href'))
++
++    def handle_data(self, data):
++        if self.parts is not None:
++            self.parts.append(data)
++
++    def handle_endtag(self, tag):
++        if tag == 'script' and self.parts is not None:
++            try:
++                self.documents.append(json.loads(''.join(self.parts)))
++            except ValueError:
++                pass
++            self.parts = None
++
++
++def _detail(client, identity, url, company_id, company):
++    markup = _Markup()
++    markup.feed(_get(client, url))
++    records = [d for d in markup.documents if isinstance(d, dict) and d.get('@type') == 'JobPosting']
++    if len(records) != 1 or markup.canonical != {url}:
++        raise ValueError('Ambiguous posting or canonical source.')
++    item = records[0]
++    employer = item.get('hiringOrganization')
++    if (not isinstance(employer, dict) or employer.get('name') not in ('Renesas', 'Renesas Electronics')
++            or _identity(item.get('url')) != (identity, url)):
++        raise ValueError('Renesas posting identity or employer does not match.')
++    title, description = item.get('title'), item.get('description')
++    if not isinstance(title, str) or not isinstance(description, str) or not text(title) or len(text(description)) < 80:
++        raise ValueError('Posting title or full description is absent.')
++    location = item.get('jobLocation')
++    locations = location if isinstance(location, list) else [location]
++    places = []
++    for loc in locations:
++        address = loc.get('address', {}) if isinstance(loc, dict) else {}
++        if isinstance(address, dict):
++            places.append(', '.join(str(address[k]) for k in ('addressLocality','addressRegion','addressCountry') if isinstance(address.get(k),str) and address[k]))
++    row = _base({'id': identity}, ATS, company_id, company)
++    row.update(title=text(title), description=text(description), url=url, location='; '.join(x for x in places if x))
++    return row
++
++
++def fetch_renesas(url, company_id, company, transport=None):
++    if (url, company_id, company) != (SOURCE,'COMP-0730','Renesas Electronics'):
++        return Inventory('unsupported',reason='Renesas requires its exact reviewed company/source.',source_url=url,ats=ATS)
++    client = transport or CareersTransport(timeout=8,deny_before_body=True)
++    jobs = []
++    deadline = time.monotonic() + 230
++    try:
++        links = _listing(client, deadline)
++        items = sorted(links.items())
++        def read(pair):
++            worker = CareersTransport(timeout=8,deny_before_body=True) if isinstance(client,CareersTransport) else client
++            return _detail(worker,*pair,company_id,company)
++        workers = 15 if isinstance(client,CareersTransport) else 1
++        with ThreadPoolExecutor(max_workers=workers) as pool:
++            # Only one bounded batch in flight; stop scheduling on any denial or inconsistent detail.
++            for offset in range(0,len(items),workers):
++                if time.monotonic() >= deadline:
++                    raise FetchError("partial", "Renesas bounded detail time limit reached.")
++                for row in pool.map(read,items[offset:offset+workers]):
++                    jobs.append(row)
++        if _listing(client, deadline) != links:
++            raise FetchError('partial','Renesas inventory changed during final recheck.')
++        return Inventory('complete',jobs,f'Renesas Attrax: {len(jobs)} full postings and stable public inventory.',SOURCE,ATS)
++    except FetchError as error:
++        return Inventory(error.status,jobs,error.reason,SOURCE,ATS)
++    except (ValueError,TypeError,AttributeError,UnicodeError):
++        return Inventory('partial',jobs,'Renesas public detail identity or schema could not be verified.',SOURCE,ATS)
+diff --git a/dev/wrapper-coder/tools/sheet_wrapper_candidate.py b/dev/wrapper-coder/tools/sheet_wrapper_candidate.py
+--- a/dev/wrapper-coder/tools/sheet_wrapper_candidate.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_candidate.py
+@@ -14,6 +14,9 @@
+ def _edit_chain(store, state, receipts, before, after, changed):
+     if state.get('ordinary_wrapper_successor_approval'):
+         from supermicro_reviewed_pair import verify_chain
++        return verify_chain(store,state,receipts,before,after,changed)
++    if state.get('renesas_reviewed_correction'):
++        from renesas_reviewed_correction import verify_chain
+         return verify_chain(store,state,receipts,before,after,changed)
+     if state.get('iteris_reviewed_correction'):
+         from iteris_reviewed_correction import verify_chain
+diff --git a/dev/wrapper-coder/tools/sheet_wrapper_pickup.py b/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
+--- a/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_pickup.py
+@@ -809,6 +809,81 @@
+             and row['category'] == 'adapter_regression' and module == 'successfactors'
+             and row['evidence_code'] == 'unhandled_public_job_links'):
+         tests.append('tests/test_krones_ordinary.py')
++    from job_search_helper.ats import ATTRAX_LISTING_GAP_CODE
++    if row['evidence_code'] == ATTRAX_LISTING_GAP_CODE:
++        from job_search_helper.ats import validate_outcome_failure
++        failure = validate_outcome_failure(row.get('observed_failure'))
++        if (not failure or failure['evidence_code'] != ATTRAX_LISTING_GAP_CODE
++                or row['category'] != 'adapter_regression'
++                or (row['company_id'], row['company'], row['official_careers_url'], row['ats_source'].casefold())
++                != ('COMP-0730', 'Renesas Electronics', 'https://jobs.renesas.com/jobs', 'official careers')):
++            raise ValueError('Exact Renesas public listing evidence is required.')
++        targets = ['src/job_search_helper/ats.py', 'src/job_search_helper/company_comp_0730.py']
++        tests = ['tests/test_ats.py', 'tests/test_attrax.py', 'tests/test_renesas_wrapper.py']
++    from job_search_helper.ats import BROWSER_PUBLIC_ROUTE_CODE
++    if row['evidence_code']==BROWSER_PUBLIC_ROUTE_CODE:
++        from job_search_helper.ats import validate_outcome_failure
++        failure=validate_outcome_failure(row.get('observed_failure'))
++        if (not failure or failure['evidence_code']!=BROWSER_PUBLIC_ROUTE_CODE
++                or row['category']!='adapter_regression'
++                or failure['evidence']['company_id']!=row['company_id']
++                or failure['evidence']['source']!=row['official_careers_url']):
++            raise ValueError('Exact source-bound browser discovery evidence is required.')
++        targets=['src/job_search_helper/ats.py']
++        tests=['tests/test_ats.py']
++    from job_search_helper.ats import TALEO_SNAPSHOT_DETAIL_CODE
++    if row['evidence_code']==TALEO_SNAPSHOT_DETAIL_CODE:
++        from job_search_helper.ats import validate_outcome_failure
++        failure=validate_outcome_failure(row.get('observed_failure'))
++        if (not failure or failure['evidence_code']!=TALEO_SNAPSHOT_DETAIL_CODE
++                or row['category']!='full_description_regression'
++                or (row['company_id'],row['company'],row['official_careers_url'],row['ats_source'].casefold()) !=
++                    ('COMP-0631','BELL','https://www.bellflight.com/careers','taleo')):
++            raise ValueError('Exact Bell encoded detail evidence is required.')
++        targets=['src/job_search_helper/taleo.py']
++        tests=['tests/test_ats.py','tests/test_taleo.py']
++    # Arm's exact producer proof identifies the TalentBrew parser, not a generic ATS edit.
++    from job_search_helper.ats import TALENTBREW_CONTINUATION_CODE
++    if row['evidence_code'] == TALENTBREW_CONTINUATION_CODE:
++        from job_search_helper.ats import validate_outcome_failure
++        failure=validate_outcome_failure(row.get('observed_failure'))
++        if (not failure or failure['evidence_code']!=TALENTBREW_CONTINUATION_CODE
++                or row['category']!='pagination_regression'
++                or (row['company_id'],row['company'],row['official_careers_url'],row['ats_source'].casefold()) !=
++                    ('COMP-0724','Arm','https://careers.arm.com/search-jobs','talentbrew')):
++            raise ValueError('Exact Arm continuation evidence is required.')
++        targets=['src/job_search_helper/talentbrew.py']
++        tests=['tests/test_ats.py','tests/test_talentbrew.py']
++    # These producer-qualified defects must be routed to their actual parser.
++    # Keep the exact source evidence in the assignment; no generic provider
++    # name or textual failure can select these special routes.
++    from job_search_helper.ats import (JOBS2WEB_SHORT_RANGE_CODE,
++                                       ORACLE_LISTING_DETAIL_CODE, validate_outcome_failure)
++    if row['evidence_code'] in {JOBS2WEB_SHORT_RANGE_CODE, ORACLE_LISTING_DETAIL_CODE}:
++        failure = validate_outcome_failure(row.get('observed_failure'))
++        if (not failure or failure['evidence_code'] != row['evidence_code']
++                or failure['category'] != row['category']
++                or failure['evidence']['company_id'] != row['company_id']):
++            raise ValueError('Exact producer evidence is required for this repair route.')
++        if row['evidence_code'] == JOBS2WEB_SHORT_RANGE_CODE:
++            from job_search_helper.company_sources import REPAIRS, repair_source
++            from job_search_helper.partial_wrapper_evidence import KOMATSU_OPERATION
++            repair = REPAIRS.get(row['company_id'])
++            _, board, _ = repair_source(row['ats_source'], row['official_careers_url'],
++                                        row['company_id'], row['company'])
++            if not repair or repair['company'] != row['company'] or board != failure['evidence']['board']:
++                raise ValueError('The current employer/source does not match the listing evidence.')
++            module = 'komatsu' if failure['evidence']['operation'] == KOMATSU_OPERATION else 'successfactors'
++        else:
++            from job_search_helper.company_sources import repair_source
++            from job_search_helper.oracle import supports_oracle
++            ats, board, _ = repair_source(row['ats_source'], row['official_careers_url'],
++                                          row['company_id'], row['company'])
++            if not supports_oracle(ats, board) or board.rstrip('/') != failure['evidence']['board']:
++                raise ValueError('The current Oracle board does not match the listing evidence.')
++            module = 'oracle'
++        targets = [f'src/job_search_helper/{module}.py']
++        tests = ['tests/test_ats.py', f'tests/test_{module}.py']
+     return {
+         'company_id': row['company_id'], 'company': row['company'],
+         'configured_url': row['official_careers_url'], 'tests': tests, 'source_targets': targets,
+diff --git a/dev/wrapper-coder/tools/sheet_wrapper_rows.py b/dev/wrapper-coder/tools/sheet_wrapper_rows.py
+--- a/dev/wrapper-coder/tools/sheet_wrapper_rows.py
++++ b/dev/wrapper-coder/tools/sheet_wrapper_rows.py
+@@ -17,7 +17,8 @@
+     cycle_id = company.get('Active Cycle ID')
+     if (not isinstance(cycle_id, str) or not CYCLE_ID.fullmatch(cycle_id)
+             or company.get('Next Action') != wrapper_marker(cycle_id)
+-            or company.get('Claimed By') or company.get('Claim Token')):
++            or company.get('Claimed By') or company.get('Claim Token') or company.get('Claim Expires At')
++            or str(company.get('Scan State', '')).strip().casefold() == 'blocked / manual review'):
+         return None
+     if cycle_id not in cycles:
+         cycles[cycle_id] = state.cycle(cycle_id)
+@@ -51,8 +52,8 @@
+ 
+     cid, cycle_id = company.get('Company ID'), company.get('Active Cycle ID')
+     if (not isinstance(cycle_id, str) or not CYCLE_ID.fullmatch(cycle_id)
+-            or company.get('Claimed By') or company.get('Claim Token')
+-            or company.get('Scan State') == 'Blocked / Manual Review'):
++            or company.get('Claimed By') or company.get('Claim Token') or company.get('Claim Expires At')
++            or str(company.get('Scan State', '')).strip().casefold() == 'blocked / manual review'):
+         return None
+     rows = state.connection.execute("""SELECT observation_sha256,request FROM ordinary_wrapper_requests
+         WHERE cycle_id=? AND company_id=?""", (cycle_id, cid)).fetchall()
+@@ -166,7 +167,12 @@
+     if not requests:
+         return []
+     admitted = {}
++    request_ids = set()
+     for request in requests:
++        if engineering and set(request) == {'request_id'}:
++            if isinstance(request['request_id'], str):
++                request_ids.add(request['request_id'])
++            continue
+         key = request['company_id'], request['cycle_id']
+         if admitted.setdefault(key, request) != request:
+             raise ValueError('Conflicting wrapper request identities for the same company and cycle.')
+@@ -174,7 +180,14 @@
+     if cli.storage_backend() != 'sqlite':
+         return []
+     with closing(cli.get_repository(write=False)) as local, closing(State(cli.state_path(), readonly=True)) as state:
+-        return list(_local_candidates(local, state, already_handled=already_handled, requests=admitted, engineering=engineering).values())
++        rows = list(_local_candidates(local, state, already_handled=already_handled, requests=admitted,
++                                      engineering=engineering).values()) if admitted else []
++        if request_ids:
++            from job_search_helper.ordinary_wrapper_queue import current_company_controls, linked_engineering_requests
++
++            linked = linked_engineering_requests(state.connection, request_ids, companies=current_company_controls(local.db))
++            rows.extend(row for row in linked if not (already_handled and already_handled(row)))
++        return rows
+ 
+ 
+ def read_wrapper_requests(*, already_handled=None):
+diff --git a/src/job_search_helper/ats.py b/src/job_search_helper/ats.py
+--- a/src/job_search_helper/ats.py
++++ b/src/job_search_helper/ats.py
+@@ -95,6 +95,10 @@
+     # F6 inventory payload, frozen plan, or publication receipt.
+     outcome_failure: dict | None = None
+     verified_zero: str | None = None
++    case_evidence: dict | None = None
++    # Transient evidence: never persists unless promoted through the typed native envelope.
++    verified_discovery_gap: bool = False
++    browser_public_evidence: dict | None = None
+ 
+ 
+ @dataclass
+@@ -105,11 +109,12 @@
+ 
+ 
+ class FetchError(Exception):
+-    def __init__(self, status: str, reason: str, *, outcome_failure=None):
++    def __init__(self, status: str, reason: str, *, outcome_failure=None, verified_discovery_gap=False):
+         super().__init__(reason)
+         self.status = status
+         self.reason = reason
+         self.outcome_failure = validate_outcome_failure(outcome_failure)
++        self.verified_discovery_gap = verified_discovery_gap is True
+ 
+ 
+ _OUTCOME_FAILURE_SCHEMA = 'outcome-failure-v1'
+@@ -119,14 +124,20 @@
+ CROWN_LISTING_RANGE_CODE = 'successfactors_crown_listing_range_missing'
+ ATS_LISTING_RANGE_CODE = 'successfactors_ats_listing_range_missing'
+ SUCCESSFACTORS_TILE_LISTING_CODE = 'successfactors_tile_listing_unhandled'
++ATTRAX_LISTING_GAP_CODE = 'attrax_verified_public_listing_gap'
++BROWSER_PUBLIC_ROUTE_CODE = 'browser_verified_public_postings_without_route'
++TALEO_SNAPSHOT_DETAIL_CODE = 'taleo_verified_encoded_detail_gap'
++TALENTBREW_CONTINUATION_CODE = 'talentbrew_verified_next_control_mismatch'
++ORACLE_LISTING_DETAIL_CODE = 'oracle_verified_listing_detail_gap'
++JOBS2WEB_SHORT_RANGE_CODE = 'jobs2web_short_complete_listing_range'
+ ATS_CORPORATION_SOURCE = 'https://jobs.atsautomation.com/search/?createNewAlert=false&q=&locationsearch=&optionsFacetsDD_brand=&optionsFacetsDD_country=&optionsFacetsDD_location=&optionsFacetsDD_lang='
+ _OUTCOME_FAILURE_CODES = {
+     'adapter_regression': frozenset({'unsupported_public_ats_link', 'unhandled_public_job_links',
+-                                     SUCCESSFACTORS_TILE_LISTING_CODE}),
++                                     SUCCESSFACTORS_TILE_LISTING_CODE, BROWSER_PUBLIC_ROUTE_CODE, ATTRAX_LISTING_GAP_CODE}),
+     'access_denied': frozenset({'human_verification', 'public_access_denied'}),
+     'temporary_transport': frozenset({'network_retry_exhausted', 'retryable_http_status'}),
+-    'pagination_regression': frozenset({ACQUIRETM_PAGINATION_CODE, CROWN_LISTING_RANGE_CODE, ATS_LISTING_RANGE_CODE}),
+-    'full_description_regression': frozenset({BREEZY_EMBRAER_HEADING_CODE}),
++    'pagination_regression': frozenset({ACQUIRETM_PAGINATION_CODE, CROWN_LISTING_RANGE_CODE, ATS_LISTING_RANGE_CODE, JOBS2WEB_SHORT_RANGE_CODE, TALENTBREW_CONTINUATION_CODE}),
++    'full_description_regression': frozenset({BREEZY_EMBRAER_HEADING_CODE, ORACLE_LISTING_DETAIL_CODE, TALEO_SNAPSHOT_DETAIL_CODE}),
+ }
+ 
+ 
+@@ -201,6 +212,98 @@
+             or code not in _OUTCOME_FAILURE_CODES.get(category, ())):
+         return None
+     envelope = {'schema': schema, 'category': category, 'evidence_code': code}
++    if code == ATTRAX_LISTING_GAP_CODE:
++        proof = value.get('evidence')
++        if (type(proof) is not dict or set(proof) != {
++                'company_id', 'source', 'board', 'advertised_total', 'first_page_count', 'posting_identity_sha256'}
++                or proof['company_id'] != 'COMP-0730'
++                or proof['board'] != proof['source']
++                or proof['source'] != 'https://jobs.renesas.com/jobs'
++                or type(proof['advertised_total']) is not int
++                or type(proof['first_page_count']) is not int
++                or not 2 <= proof['first_page_count'] < proof['advertised_total'] <= 10000
++                or not isinstance(proof['posting_identity_sha256'], str)
++                or not re.fullmatch(r'[a-f0-9]{64}', proof['posting_identity_sha256'])):
++            return None
++        envelope['evidence'] = dict(proof)
++    if code == BROWSER_PUBLIC_ROUTE_CODE:
++        proof=value.get('evidence')
++        if (type(proof) is not dict or set(proof) != {
++                'company_id','source','board','verified_count','posting_identity_sha256'}
++                or not isinstance(proof['company_id'],str)
++                or not re.fullmatch(r'COMP-[0-9]{4,}',proof['company_id'])
++                or not isinstance(proof['source'],str) or proof['source']!=proof['board']
++                or not 0 < len(proof['source']) <= 512
++                or type(proof['verified_count']) is not int or not 2<=proof['verified_count']<=1000
++                or not isinstance(proof['posting_identity_sha256'],str)
++                or not re.fullmatch(r'[a-f0-9]{64}',proof['posting_identity_sha256'])):
++            return None
++        try:
++            source=urlsplit(proof['source'])
++            if source.scheme!='https' or not source.hostname or source.username or source.password or source.fragment:
++                return None
++        except ValueError:
++            return None
++        envelope['evidence']=dict(proof)
++    if code == TALEO_SNAPSHOT_DETAIL_CODE:
++        proof=value.get('evidence')
++        if (type(proof) is not dict or set(proof) != {
++                'company_id','board','affected_count','advertised_total','affected_identity_sha256'}
++                or proof['company_id']!='COMP-0631'
++                or proof['board']!='https://textron.taleo.net/careersection/bell/jobsearch.ftl'
++                or type(proof['affected_count']) is not int or type(proof['advertised_total']) is not int
++                or not 1 <= proof['affected_count'] <= proof['advertised_total'] <= 5000
++                or not isinstance(proof['affected_identity_sha256'],str)
++                or not re.fullmatch(r'[a-f0-9]{64}',proof['affected_identity_sha256'])):
++            return None
++        envelope['evidence']=dict(proof)
++    if code == TALENTBREW_CONTINUATION_CODE:
++        proof = value.get('evidence')
++        if (type(proof) is not dict or set(proof) != {
++                'company_id', 'board', 'advertised_total', 'page_size', 'distinct_first_page',
++                'old_selector_count', 'next_page', 'control_kind', 'listing_sha256',
++                'employer_verified_count'}
++                or proof['company_id'] != 'COMP-0724'
++                or proof['board'] != 'https://careers.arm.com/search-jobs'
++                or any(type(proof[k]) is not int for k in (
++                    'advertised_total','page_size','distinct_first_page','old_selector_count',
++                    'next_page','employer_verified_count'))
++                or not 1 <= proof['employer_verified_count'] <= proof['distinct_first_page'] == proof['page_size'] <= 100
++                or not proof['page_size'] < proof['advertised_total'] <= 10000
++                or proof['next_page'] != 2 or not 0 <= proof['old_selector_count'] <= 100
++                or proof['old_selector_count'] == 1
++                or proof['control_kind'] not in ('rel-next','aria-next','class-next')
++                or not isinstance(proof['listing_sha256'],str)
++                or not re.fullmatch(r'[0-9a-f]{64}',proof['listing_sha256'])):
++            return None
++        envelope['evidence'] = dict(proof)
++    if code == ORACLE_LISTING_DETAIL_CODE:
++        evidence = value.get('evidence')
++        if (type(evidence) is not dict or set(evidence) != {
++                'company_id', 'board', 'site', 'advertised_total', 'affected_count',
++                'affected_identity_sha256', 'stable_listing'}
++                or not isinstance(evidence['company_id'], str)
++                or not re.fullmatch(r'COMP-[0-9]{4,}', evidence['company_id'])
++                or not isinstance(evidence['board'], str)
++                or not isinstance(evidence['site'], str)
++                or not re.fullmatch(r'CX(?:_[0-9]{1,12})?', evidence['site'])
++                or type(evidence['advertised_total']) is not int
++                or type(evidence['affected_count']) is not int
++                or not 1 <= evidence['affected_count'] <= evidence['advertised_total'] <= 4000
++                or evidence['stable_listing'] is not True
++                or not isinstance(evidence['affected_identity_sha256'], str)
++                or not re.fullmatch(r'[a-f0-9]{64}', evidence['affected_identity_sha256'])):
++            return None
++        from .oracle import supports_oracle
++        if not supports_oracle('Oracle', evidence['board']):
++            return None
++        envelope['evidence'] = dict(evidence)
++    if code == JOBS2WEB_SHORT_RANGE_CODE:
++        from .partial_wrapper_evidence import confirmed_page_example
++        evidence = value.get('evidence')
++        if not confirmed_page_example(evidence):
++            return None
++        envelope['evidence'] = dict(evidence)
+     if code == SUCCESSFACTORS_TILE_LISTING_CODE:
+         evidence = _successfactors_tile_evidence(value.get('evidence'))
+         if evidence is None:
+@@ -1214,6 +1317,9 @@
+     if careers_url in {'https://jobs.kbr.com/', 'https://jobs.kbr.com/jobs.html'}:
+         from .kbr import fetch_kbr, SOURCE
+         return fetch_kbr(SOURCE, company_id, company, discovery_transport, transport)
++    if company_id == 'COMP-0730' and company == 'Renesas Electronics' and careers_url == 'https://jobs.renesas.com/jobs' and ats == 'Official careers':
++        from .company_comp_0730 import fetch_renesas
++        return fetch_renesas(careers_url, company_id, company, discovery_transport or transport)
+     if careers_url == 'https://careers.wabtec.com/jobs':
+         from .attrax import fetch_attrax
+         return fetch_attrax(careers_url, company_id, company, discovery_transport or transport)
+@@ -1411,10 +1517,14 @@
+             discovery_note = f"Discovered {name} board {root}{board} from {evidence}. "
+         except FetchError as error:
+             failure = error.outcome_failure
++            if (failure and failure['evidence_code'] == ATTRAX_LISTING_GAP_CODE
++                    and (company_id, company, ats.casefold(), careers_url) !=
++                    ('COMP-0730', 'Renesas Electronics', 'official careers', 'https://jobs.renesas.com/jobs')):
++                failure = None
+             source = (failure['evidence']['board'] if failure and failure['evidence_code'] == SUCCESSFACTORS_TILE_LISTING_CODE
+                       else careers_url)
+             return Inventory(error.status, reason=error.reason, source_url=source,
+-                             outcome_failure=error.outcome_failure)
++                             outcome_failure=failure, verified_discovery_gap=error.verified_discovery_gap)
+         except (OSError, ValueError, TypeError, AttributeError):
+             return Inventory("failed", reason="Careers page transport or parsing failed; discovery did not complete.", source_url=careers_url)
+     if name in FAMILIES:
+diff --git a/src/job_search_helper/browser_scraper.py b/src/job_search_helper/browser_scraper.py
+--- a/src/job_search_helper/browser_scraper.py
++++ b/src/job_search_helper/browser_scraper.py
+@@ -8,7 +8,7 @@
+ import time
+ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
+ 
+-from .ats import Inventory, has_lever_scope
++from .ats import Inventory, has_lever_scope, outcome_failure, BROWSER_PUBLIC_ROUTE_CODE
+ from .core import canonicalize_url, plain_text
+ from .browser_progress import BrowserProgress
+ 
+@@ -420,6 +420,7 @@
+         : clean(document.querySelector('h1')?.innerText) || fallbackTitle;
+     let description = '';
+     let jobLocation = '';
++    const publicProofs = [];
+     const walk = value => {
+         if (!value || typeof value !== 'object') return;
+         const types = [].concat(value['@type'] || []);
+@@ -428,6 +429,13 @@
+             const doc = new DOMParser().parseFromString(value.description, 'text/html');
+             description = clean(doc.body.textContent);
+             jobLocation = addressText(value.jobLocation) || addressText(value.applicantLocationRequirements) || jobLocation;
++            const identifier = typeof value.identifier === 'object' ? value.identifier?.value : value.identifier;
++            const canonical = typeof value.url === 'string' ? value.url :
++                (typeof value.mainEntityOfPage === 'string' ? value.mainEntityOfPage : value.mainEntityOfPage?.['@id']);
++            publicProofs.push({employer: typeof value.hiringOrganization?.name === 'string' ? value.hiringOrganization.name : '',
++                identifier: (typeof identifier === 'string' || typeof identifier === 'number') ? String(identifier) : '',
++                url: typeof canonical === 'string' ? canonical : '', visited:location.href,
++                title, full:description.length>=120});
+         }
+         for (const child of Object.values(value)) {
+             if (Array.isArray(child)) child.forEach(walk);
+@@ -458,8 +466,9 @@
+     }
+     if (!title || description.length < 120) return false;
+     const value = {title, location: jobLocation, description};
++    if (publicProofs.length === 1) value.publicPosting = publicProofs[0];
+     if (!settle) return value;
+-    const signature = title + '\n' + jobLocation + '\n' + description;
++    const signature = title + '\n' + jobLocation + '\n' + description + '\n' + JSON.stringify(value.publicPosting || null);
+     const previous = window.__jshDetailContent;
+     if (!previous || previous.signature !== signature) {
+         window.__jshDetailContent = {signature, at: performance.now()};
+@@ -506,6 +515,8 @@
+         except BrowserTimeout:
+             # Navigation can time out after useful HTML has already arrived.
+             content = detail.evaluate(DETAIL_CONTENT, {'fallbackTitle': link['title'], 'settle': False})
++            if isinstance(content,dict):
++                content.pop('publicPosting', None) # timeout fallback is not a fresh settled witness
+         if not content or not content.get('description'):
+             raise DetailUnavailable('Job description not available yet')
+         return content
+@@ -659,6 +670,60 @@
+     return Inventory("complete", jobs, f"Browser fallback scraped all {len(jobs)} scoped Taleo postings.", careers_url, ats or "Taleo")
+ 
+ 
++def _visible_origin_posting_urls(page, listing_url, source, links):
++    """Evidence only: exact configured initial page and its visible anchors."""
++    try:
++        if (not isinstance(page.url,str) or canonicalize_url(page.url)!=canonicalize_url(source)
++                or canonicalize_url(listing_url)!=canonicalize_url(source)):
++            return set()
++        hrefs=page.locator('a[href]').evaluate_all("""els=>els.filter(e=>{
++          const s=getComputedStyle(e);return e.getClientRects().length>0 &&
++            s.visibility==='visible' && s.display!=='none';
++        }).map(e=>e.href)""")
++        if not isinstance(hrefs,list) or len(hrefs)>MAX_BROWSER_JOBS*10:
++            return set()
++        visible={canonicalize_url(url) for url in hrefs if isinstance(url,str) and url.startswith('https://')}
++        return visible & {canonicalize_url(link['url']) for link in links}
++    except Exception:
++        # Optional evidence capture must never interfere with normal scraping.
++        return set()
++
++
++def _verified_browser_posting(content, link, source, company):
++    """Transient exact employer-owned public JSON-LD witness, never guessed from title/URL."""
++    proof=content.get('publicPosting') if isinstance(content,dict) else None
++    if (not isinstance(proof,dict) or set(proof)!={'employer','identifier','url','visited','title','full'}
++            or not all(isinstance(proof[k],str) for k in ('employer','identifier','url','visited','title'))
++            or proof['full'] is not True or not isinstance(content.get('description'),str) or len(content['description'])<120
++            or proof['title']!=content.get('title')
++            or not 0<len(proof['identifier'].strip())<=160):
++        return None
++    from .talentbrew import employer_key
++    if not employer_key(company) or employer_key(proof['employer'])!=employer_key(company):
++        return None
++    try:
++        requested=canonicalize_url(link['url'])
++        urls=[canonicalize_url(proof['url']),canonicalize_url(proof['visited']),requested]
++        origin=urlsplit(source)
++        if (not requested or len(set(urls))!=1 or not _looks_like_posting_url(requested)
++                or (urlsplit(requested).scheme,urlsplit(requested).netloc)!=(origin.scheme,origin.netloc)
++                or origin.scheme!='https'):
++            return None
++    except (ValueError,KeyError,TypeError):
++        return None
++    return requested, proof['identifier'].strip()
++
++
++def _public_browser_evidence(witnesses, source, company_id):
++    if len(witnesses)<2 or len(witnesses)>MAX_BROWSER_JOBS:
++        return None
++    if len({url for url,_ in witnesses})!=len(witnesses) or len({ident for _,ident in witnesses})!=len(witnesses):
++        return None
++    sha=hashlib.sha256(json.dumps(sorted(witnesses), separators=(',',':')).encode()).hexdigest()
++    return {'company_id':company_id,'source':source,'board':source,
++            'verified_count':len(witnesses),'posting_identity_sha256':sha}
++
++
+ def fetch_browser_inventory(ats: str, careers_url: str, company_id: str, company: str,
+                             *, headless: bool = True, timeout_ms: int = 30000,
+                             progress: BrowserProgress | None = None) -> Inventory:
+@@ -702,6 +767,9 @@
+     _repair_mantech_progress(progress)
+     _exclude_saved_navigation(progress, careers_url)
+     listing = progress.listing(careers_url)
++    verified_postings = set()
++    fresh_listing_links = set()
++    fresh_listing = not listing['visited'] and not progress.entries()
+     error = ''
+     deadline = time.monotonic() + MAX_BROWSER_SECONDS
+     try:
+@@ -742,6 +810,8 @@
+                             raise ListingUnavailable(f'Listing HTTP {response.status}')
+                         page.wait_for_timeout(500)
+                         links = _extract_links(page, careers_url)
++                        if fresh_listing and response is not None and 200<=response.status<300:
++                            fresh_listing_links.update(_visible_origin_posting_urls(page,listing_url,careers_url,links))
+                         candidates = _listing_pages(page, page.url or listing_url)
+                         text = _page_text(page)
+                         if not links and not candidates and not progress.entries() and not NO_OPENINGS.search(text):
+@@ -803,6 +873,9 @@
+                             "work_arrangement": work_arrangement, "description": content['description']}
+                         # Commit each success before requesting the next page.
+                         progress.save_job(url, job)
++                        witness=_verified_browser_posting(content,link,careers_url,company)
++                        if witness and witness[0] in fresh_listing_links:
++                            verified_postings.add(witness)
+                     if budget_exhausted:
+                         break
+                 page.close()
+@@ -819,7 +892,9 @@
+     reason = (f"Browser fallback saved {len(jobs)} job descriptions; {len(pending)} job URLs await retry. "
+               "Inventory completeness unknown; no closure inference. " + error).strip()
+     return Inventory("partial", jobs, reason, careers_url, ats or "Browser",
+-                     browser_pending_urls=pending, browser_discovery_incomplete=discovery_incomplete)
++                     browser_pending_urls=pending, browser_discovery_incomplete=discovery_incomplete,
++                     browser_public_evidence=(_public_browser_evidence(verified_postings,careers_url,company_id)
++                         if fresh_listing and not error and not pending and not discovery_incomplete else None))
+ 
+ 
+ def _merge_fallback_jobs(direct_jobs, browser_jobs):
+@@ -935,6 +1010,15 @@
+         if (chosen is not result and chosen.outcome_failure is None and result.outcome_failure is not None
+                 and result.outcome_failure.get('category') == 'adapter_regression'):
+             chosen.outcome_failure = result.outcome_failure
++        if (result.verified_discovery_gap and result.outcome_failure is None
++                and chosen is browser_result and chosen.status=='partial'
++                and chosen.outcome_failure is None and chosen.browser_public_evidence):
++            try:
++                chosen.outcome_failure=outcome_failure('adapter_regression',BROWSER_PUBLIC_ROUTE_CODE,
++                                                       evidence=chosen.browser_public_evidence)
++            except ValueError:
++                # An unpromotable witness must not discard useful partial jobs.
++                pass
+         chosen.browser_pending_urls = browser_result.browser_pending_urls
+         chosen.browser_discovery_incomplete = browser_result.browser_discovery_incomplete
+         if chosen.browser_pending_urls or chosen.browser_discovery_incomplete:
+diff --git a/src/job_search_helper/company_comp_0730.py b/src/job_search_helper/company_comp_0730.py
+new file mode 100644
+--- /dev/null
++++ b/src/job_search_helper/company_comp_0730.py
+@@ -0,0 +1,163 @@
++"""Exact Renesas public Attrax board; stable listing identity and scoped details."""
++from concurrent.futures import ThreadPoolExecutor
++from html.parser import HTMLParser
++import json
++import re
++import time
++from urllib.parse import urljoin, urlsplit
++
++from .ats import FetchError, Inventory, _base, _challenge, text
++from .attrax import _Links
++from .discovery import CareersTransport
++
++SOURCE = 'https://jobs.renesas.com/jobs'
++HOST = 'jobs.renesas.com'
++ATS = 'SmartRecruiters Attrax'
++PAGE_SIZE = 48
++MAX_PAGES = 100
++
++
++def _identity(value):
++    if not isinstance(value, str):
++        return None
++    url = urljoin(SOURCE, value)
++    p = urlsplit(url)
++    match = re.fullmatch(r'/job/[^/]+-jid-([0-9]+)', p.path)
++    if p.scheme != 'https' or p.netloc != HOST or p.query or p.fragment or not match:
++        return None
++    return match[1], url
++
++
++def _get(client, url):
++    response = client.get(url)
++    if response.status in (401, 403, 429) or _challenge(response, expect_html=True):
++        raise FetchError('blocked', 'Renesas public source requires manual access review.')
++    if response.status != 200:
++        raise FetchError('partial', 'Renesas public source was unavailable.')
++    return response.body.decode('utf-8', 'replace')
++
++
++def _listing(client, deadline):
++    seen = {}
++    expected = None
++    for page in range(1, MAX_PAGES + 1):
++        if time.monotonic() >= deadline:
++            raise FetchError("partial", "Renesas bounded inventory time limit reached.")
++        page_url = f'{SOURCE}?page={page}&size={PAGE_SIZE}'
++        body = _get(client, page_url)
++        markup = _Markup()
++        markup.feed(body)
++        if (markup.canonical not in ({SOURCE}, {page_url})
++                or not re.search(r'<title[^>]*>[^<]*renesas',body,re.I)
++                or not re.search(r'\battrax\b',body,re.I)):
++            raise FetchError('partial','Renesas listing source identity could not be verified.')
++        counts = {int(v) for v in re.findall(r'\b([0-9]{1,5})\s+result\(s\)', body, re.I)}
++        if len(counts) != 1:
++            raise FetchError('partial', 'Renesas listing count is missing or inconsistent.')
++        total = next(iter(counts))
++        if not 0 < total <= PAGE_SIZE * MAX_PAGES:
++            raise FetchError('partial','Renesas published count is not a verified positive inventory.')
++        if expected is None:
++            expected = total
++        if total != expected:
++            raise FetchError('partial', 'Renesas listing count changed.')
++        parser = _Links()
++        parser.feed(body)
++        current = {}
++        for href, _ in parser.links:
++            identity = _identity(href)
++            if not identity:
++                continue
++            key, url = identity
++            if key in current and current[key] != url:
++                raise FetchError('partial', 'Renesas listing has conflicting posting URLs.')
++            current[key] = url
++        remaining = expected - len(seen)
++        if len(current) != min(PAGE_SIZE, remaining) or set(current) & set(seen):
++            raise FetchError('partial', 'Renesas page membership does not match the published total.')
++        seen.update(current)
++        if len(seen) == expected:
++            return seen
++    raise FetchError('partial', 'Renesas listing exceeds the bounded traversal.')
++
++
++class _Markup(HTMLParser):
++    def __init__(self):
++        super().__init__()
++        self.parts = None
++        self.documents = []
++        self.canonical = set()
++
++    def handle_starttag(self, tag, attrs):
++        attrs = dict(attrs)
++        if tag == 'script' and attrs.get('type') == 'application/ld+json':
++            self.parts = []
++        if tag == 'link' and 'canonical' in (attrs.get('rel') or '').lower().split():
++            self.canonical.add(attrs.get('href'))
++
++    def handle_data(self, data):
++        if self.parts is not None:
++            self.parts.append(data)
++
++    def handle_endtag(self, tag):
++        if tag == 'script' and self.parts is not None:
++            try:
++                self.documents.append(json.loads(''.join(self.parts)))
++            except ValueError:
++                pass
++            self.parts = None
++
++
++def _detail(client, identity, url, company_id, company):
++    markup = _Markup()
++    markup.feed(_get(client, url))
++    records = [d for d in markup.documents if isinstance(d, dict) and d.get('@type') == 'JobPosting']
++    if len(records) != 1 or markup.canonical != {url}:
++        raise ValueError('Ambiguous posting or canonical source.')
++    item = records[0]
++    employer = item.get('hiringOrganization')
++    if (not isinstance(employer, dict) or employer.get('name') not in ('Renesas', 'Renesas Electronics')
++            or _identity(item.get('url')) != (identity, url)):
++        raise ValueError('Renesas posting identity or employer does not match.')
++    title, description = item.get('title'), item.get('description')
++    if not isinstance(title, str) or not isinstance(description, str) or not text(title) or len(text(description)) < 80:
++        raise ValueError('Posting title or full description is absent.')
++    location = item.get('jobLocation')
++    locations = location if isinstance(location, list) else [location]
++    places = []
++    for loc in locations:
++        address = loc.get('address', {}) if isinstance(loc, dict) else {}
++        if isinstance(address, dict):
++            places.append(', '.join(str(address[k]) for k in ('addressLocality','addressRegion','addressCountry') if isinstance(address.get(k),str) and address[k]))
++    row = _base({'id': identity}, ATS, company_id, company)
++    row.update(title=text(title), description=text(description), url=url, location='; '.join(x for x in places if x))
++    return row
++
++
++def fetch_renesas(url, company_id, company, transport=None):
++    if (url, company_id, company) != (SOURCE,'COMP-0730','Renesas Electronics'):
++        return Inventory('unsupported',reason='Renesas requires its exact reviewed company/source.',source_url=url,ats=ATS)
++    client = transport or CareersTransport(timeout=8,deny_before_body=True)
++    jobs = []
++    deadline = time.monotonic() + 230
++    try:
++        links = _listing(client, deadline)
++        items = sorted(links.items())
++        def read(pair):
++            worker = CareersTransport(timeout=8,deny_before_body=True) if isinstance(client,CareersTransport) else client
++            return _detail(worker,*pair,company_id,company)
++        workers = 15 if isinstance(client,CareersTransport) else 1
++        with ThreadPoolExecutor(max_workers=workers) as pool:
++            # Only one bounded batch in flight; stop scheduling on any denial or inconsistent detail.
++            for offset in range(0,len(items),workers):
++                if time.monotonic() >= deadline:
++                    raise FetchError("partial", "Renesas bounded detail time limit reached.")
++                for row in pool.map(read,items[offset:offset+workers]):
++                    jobs.append(row)
++        if _listing(client, deadline) != links:
++            raise FetchError('partial','Renesas inventory changed during final recheck.')
++        return Inventory('complete',jobs,f'Renesas Attrax: {len(jobs)} full postings and stable public inventory.',SOURCE,ATS)
++    except FetchError as error:
++        return Inventory(error.status,jobs,error.reason,SOURCE,ATS)
++    except (ValueError,TypeError,AttributeError,UnicodeError):
++        return Inventory('partial',jobs,'Renesas public detail identity or schema could not be verified.',SOURCE,ATS)
+diff --git a/src/job_search_helper/company_repair_checkpoint.py b/src/job_search_helper/company_repair_checkpoint.py
+--- a/src/job_search_helper/company_repair_checkpoint.py
++++ b/src/job_search_helper/company_repair_checkpoint.py
+@@ -64,6 +64,8 @@
+         "outcome_failure": item.get("outcome_failure"),
+         "fields": {field: item.get(field) for field in _FIELDS},
+     }
++    if item.get("case_evidence") is not None:
++        data["case_evidence"] = item["case_evidence"]
+     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+     return sha256(encoded).hexdigest()
+ 
+diff --git a/src/job_search_helper/discovery.py b/src/job_search_helper/discovery.py
+--- a/src/job_search_helper/discovery.py
++++ b/src/job_search_helper/discovery.py
+@@ -3,6 +3,7 @@
+ 
+ from html.parser import HTMLParser
+ from http.client import HTTPException, HTTPSConnection
++from hashlib import sha256
+ import ipaddress
+ import re
+ import socket
+@@ -10,7 +11,7 @@
+ import time
+ from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
+ 
+-from .ats import FetchError, HTTPResponse, _challenge, outcome_failure, resolve_board
++from .ats import FetchError, HTTPResponse, _challenge, outcome_failure, resolve_board, ATTRAX_LISTING_GAP_CODE
+ 
+ 
+ MAX_HTML_BYTES = 2 * 1024 * 1024
+@@ -301,6 +302,59 @@
+     return name, board, root
+ 
+ 
++class _AttraxListing(HTMLParser):
++    """Extract only canonical source identity and distinct source-bound listing links."""
++    def __init__(self):
++        super().__init__(convert_charrefs=True)
++        self.canonicals = set()
++        self.links = set()
++        self.in_title = False
++        self.title = []
++
++    def handle_starttag(self, tag, attrs):
++        attrs = dict(attrs)
++        if tag == 'title':
++            self.in_title = True
++        if tag == 'link' and 'canonical' in (attrs.get('rel') or '').lower().split():
++            self.canonicals.add(attrs.get('href', ''))
++        if tag == 'a' and 'hidden' not in attrs and attrs.get('aria-hidden') != 'true':
++            href = attrs.get('href') or ''
++            url = urlsplit(urljoin('https://jobs.renesas.com/jobs', href))
++            match = re.fullmatch(r'/job/[^/]+-jid-([0-9]{1,20})', url.path)
++            if match and url.scheme == 'https' and url.netloc == 'jobs.renesas.com' and not url.query and not url.fragment:
++                self.links.add(match[1])
++
++    def handle_endtag(self, tag):
++        if tag == 'title':
++            self.in_title = False
++
++    def handle_data(self, data):
++        if self.in_title:
++            self.title.append(data)
++
++
++def _attrax_listing_gap(source, html):
++    # Exact reviewed employer listing. A title, provider name or URL alone
++    # never qualifies. Count mismatch proves incomplete coverage, not a
++    # complete inventory or correctness of a future wrapper.
++    if source != 'https://jobs.renesas.com/jobs' or not re.search(r'\battrax\b', html, re.I):
++        return None
++    parser = _AttraxListing()
++    try:
++        parser.feed(html)
++        parser.close()
++    except ValueError:
++        return None
++    counts = {int(x) for x in re.findall(r'\b([0-9]{1,5})\s+result\(s\)', html, re.I)}
++    if (parser.canonicals != {source} or 'renesas' not in ''.join(parser.title).casefold()
++            or len(counts) != 1 or not 2 <= len(parser.links) < next(iter(counts)) <= 10000):
++        return None
++    return outcome_failure('adapter_regression', ATTRAX_LISTING_GAP_CODE, evidence={
++        'company_id': 'COMP-0730', 'source': source, 'board': source, 'advertised_total': next(iter(counts)),
++        'first_page_count': len(parser.links),
++        'posting_identity_sha256': sha256(','.join(sorted(parser.links)).encode()).hexdigest()})
++
++
+ def discover_board(ats, careers_url, transport=None):
+     if any(marker in ats.casefold() for marker in ("shared", "parent")):
+         raise FetchError("unsupported", "Shared/parent board requires an explicit company scope; automatic discovery cannot assign all parent-company jobs.")
+@@ -312,6 +366,8 @@
+     unsupported = set()
+     posting_paths = set()
+     candidate_portal = False
++    verified_origin = False
++    attrax_gap = None
+     while queue and len(visited) < MAX_DISCOVERY_PAGES:
+         url, redirects, redirect_chain = queue.pop(0)
+         if url in visited:
+@@ -351,6 +407,10 @@
+         content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+         if content_type and content_type not in ("text/html", "application/xhtml+xml"):
+             raise FetchError("unsupported", "Careers discovery expected an HTML page; provide the ATS board URL.")
++        if url == origin_url:
++            verified_origin = True
++            if response.status == 200:
++                attrax_gap = _attrax_listing_gap(origin_url, response.body.decode("utf-8", "replace"))
+         parser = _BoardLinks(url)
+         parser.feed(response.body.decode("utf-8", "replace"))
+         parser.close()
+@@ -391,14 +451,14 @@
+         for candidate in _cta_candidates(parser, origin_url):
+             if candidate not in visited and all(candidate != item[0] for item in queue):
+                 queue.append((candidate, 0, frozenset()))
+-    gap = None
++    gap = attrax_gap
+     if candidate_portal:
+         gap = outcome_failure('adapter_regression', 'unsupported_public_ats_link')
+-    elif len(posting_paths) >= 2:
++    elif gap is None and len(posting_paths) >= 2:
+         gap = outcome_failure('adapter_regression', 'unhandled_public_job_links')
+     if queue:
+-        raise FetchError("partial", "No supported ATS link found within the bounded careers-page discovery limit; the careers page is reachable but inventory completeness is unknown.", outcome_failure=gap)
++        raise FetchError("partial", "No supported ATS link found within the bounded careers-page discovery limit; the careers page is reachable but inventory completeness is unknown.", outcome_failure=gap, verified_discovery_gap=verified_origin and gap is None)
+     if unsupported:
+         names = ", ".join(sorted(unsupported))
+         raise FetchError("unsupported", f"Found {names} careers links, but that ATS is not supported yet; leave blocked or add an adapter before automatic scraping.", outcome_failure=gap)
+-    raise FetchError("partial", "No supported ATS link found on careers page or obvious same-site job links; the careers page is reachable but may use another ATS or require JavaScript, so inventory completeness is unknown.", outcome_failure=gap)
++    raise FetchError("partial", "No supported ATS link found on careers page or obvious same-site job links; the careers page is reachable but may use another ATS or require JavaScript, so inventory completeness is unknown.", outcome_failure=gap, verified_discovery_gap=verified_origin and gap is None)
+diff --git a/src/job_search_helper/engine.py b/src/job_search_helper/engine.py
+--- a/src/job_search_helper/engine.py
++++ b/src/job_search_helper/engine.py
+@@ -10,6 +10,7 @@
+ import copy
+ import hashlib
+ import json
++import logging
+ import re
+ import sqlite3
+ import time
+@@ -119,6 +120,8 @@
+                 self.connection.execute("CREATE TABLE IF NOT EXISTS reviews (cycle TEXT, key TEXT, data TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(cycle,key))")
+                 from .ordinary_wrapper_queue import install
+                 install(self.connection)
++                self.connection.execute("""CREATE TABLE IF NOT EXISTS pending_partial_intake (
++                    cycle_id TEXT PRIMARY KEY)""")
+             if self.path != ":memory:":
+                 Path(db_path).chmod(0o600)
+ 
+@@ -134,10 +137,26 @@
+         row = self.connection.execute("SELECT data FROM cycles WHERE id=?", (cycle_id,)).fetchone()
+         return json.loads(row[0]) if row else None
+ 
++    def record_partial_cases(self, cycle_id, current_companies):
++        """Reconcile one durable terminal checkpoint in its own transaction."""
++        from .partial_wrapper_intake import install, record_cycle
++
++        if self.readonly:
++            raise ValueError("Partial intake requires a writable case store.")
++        with self.connection:
++            self.connection.execute("BEGIN IMMEDIATE")
++            cycle = self.cycle(cycle_id)
++            if cycle is None:
++                raise ValueError("Unknown partial intake cycle.")
++            install(self.connection)
++            count = record_cycle(self.connection, cycle, current_companies=current_companies)
++            self.connection.execute("DELETE FROM pending_partial_intake WHERE cycle_id=?", (cycle_id,))
++            return count
++
+     def cycles(self):
+         return [json.loads(row[0]) for row in self.connection.execute("SELECT data FROM cycles ORDER BY rowid")]
+ 
+-    def save_cycle(self, cycle, *, wrapper_request=None):
++    def save_cycle(self, cycle, *, wrapper_request=None, partial_intake=False):
+         # Large inventories live in the durable inbox, separately from compact
+         # control checkpoints so saving progress does not rewrite descriptions.
+         started = time.monotonic()
+@@ -148,6 +167,8 @@
+         with self.connection:
+             self.connection.execute("INSERT INTO cycles VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                                     (stored["id"], encoded))
++            if partial_intake:
++                self.connection.execute("INSERT OR IGNORE INTO pending_partial_intake VALUES (?)", (stored["id"],))
+             if wrapper_request is not None:
+                 from .ordinary_wrapper_queue import record
+                 item = stored['companies'][wrapper_request['company_id']]
+@@ -933,7 +954,30 @@
+         self._commit({"tab": "Scan Cycles", "identity": {"Cycle ID": cycle["id"]}, "values": values,
+                       "on_insert": {"Started At": cycle["started_at"], "Started By": "Local helper (single writer)"},
+                       "append_if_missing": True})
+-        self.state.save_cycle(cycle)
++        from .sqlite_repository import SQLiteRepository
++        if not isinstance(self.state, State) or not isinstance(self.repo, SQLiteRepository):
++            self.state.save_cycle(cycle)
++            return
++        from .partial_wrapper_intake import is_ordinary_terminal
++        from .ordinary_wrapper_queue import current_company_controls
++
++        # The checkpoint and its pending marker survive a crash together. Any
++        # later local sync can finish the small outstanding batch without a fetch.
++        self.state.save_cycle(cycle, partial_intake="partial" in stages and is_ordinary_terminal(cycle))
++        pending = self.state.connection.execute(
++            "SELECT cycle_id FROM pending_partial_intake ORDER BY rowid LIMIT 8").fetchall()
++        if pending:
++            try:
++                controls = current_company_controls(self.repo.db)
++            except (sqlite3.Error, ValueError) as exc:
++                logging.getLogger(__name__).warning("Partial intake controls unavailable (%s)", type(exc).__name__)
++                return
++            for (cycle_id,) in pending:
++                try:
++                    self.state.record_partial_cases(cycle_id, controls)
++                except (ValueError, sqlite3.Error) as exc:
++                    logging.getLogger(__name__).warning(
++                        "Partial request intake pending for %s (%s)", cycle_id, type(exc).__name__)
+ 
+     def assess_interrupted_cycle_recovery(self, cycle_id):
+         """Prove an exact recovery pause is currently safe without changing data."""
+diff --git a/src/job_search_helper/inbox.py b/src/job_search_helper/inbox.py
+--- a/src/job_search_helper/inbox.py
++++ b/src/job_search_helper/inbox.py
+@@ -14,6 +14,7 @@
+ import time
+ 
+ from .ats import validate_outcome_failure
++from .partial_wrapper_evidence import confirmed_page_example
+ from .title_audit import TITLE_AUDIT_SCHEMA, remember_title_audit
+ from .browser_progress import SCHEMA as BROWSER_PROGRESS_SCHEMA
+ from . import publication_receipts
+@@ -156,13 +157,15 @@
+                     self.connection.execute("INSERT INTO destination VALUES (?)", (spreadsheet_id,))
+                 self.connection.execute("""CREATE TABLE IF NOT EXISTS inventories (
+                     cycle TEXT, company TEXT, payload TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0,
+-                    outcome_failure TEXT,
++                    outcome_failure TEXT, case_evidence TEXT,
+                     PRIMARY KEY(cycle, company))""")
+                 inventory_columns = {row[1] for row in self.connection.execute(
+                     'PRAGMA table_info(inventories)')}
+                 if 'outcome_failure' not in inventory_columns:
+                     self.connection.execute(
+                         'ALTER TABLE inventories ADD COLUMN outcome_failure TEXT')
++                if 'case_evidence' not in inventory_columns:
++                    self.connection.execute('ALTER TABLE inventories ADD COLUMN case_evidence TEXT')
+                 self.connection.execute(TITLE_AUDIT_SCHEMA)
+                 self.connection.execute(BROWSER_PROGRESS_SCHEMA)
+                 self.connection.execute("""CREATE TABLE IF NOT EXISTS sync_plans (
+@@ -324,7 +327,7 @@
+         if self.path != ":memory:":
+             Path(path).chmod(0o600)
+ 
+-    def save(self, cycle, company, payload, *, outcome_failure=None):
++    def save(self, cycle, company, payload, *, outcome_failure=None, case_evidence=None):
+         started = time.monotonic()
+         encoded = json.dumps(payload, ensure_ascii=False)
+         validated_failure = validate_outcome_failure(outcome_failure)
+@@ -333,6 +336,13 @@
+         encoded_failure = (json.dumps(validated_failure, ensure_ascii=False,
+                                       sort_keys=True, separators=(',', ':'))
+                            if validated_failure is not None else None)
++        encoded_case = None
++        if case_evidence is not None:
++            if (not confirmed_page_example(case_evidence) or case_evidence["company_id"] != company
++                    or case_evidence["board"] != payload.get("source_url")
++                    or payload.get("inventory_status") != "partial"):
++                raise ValueError("Case evidence does not describe this saved inventory.")
++            encoded_case = json.dumps(case_evidence, sort_keys=True, separators=(",", ":"))
+         with self.lock:
+             try:
+                 with self.connection:
+@@ -340,13 +350,16 @@
+                     # checkpoint indexes refer to this exact ordering/content.
+                     cursor = self.connection.execute(
+                         "INSERT OR IGNORE INTO inventories "
+-                        "(cycle,company,payload,blocked,outcome_failure) VALUES (?,?,?,?,?)",
+-                        (cycle, company, encoded, 0, encoded_failure))
++                        "(cycle,company,payload,blocked,outcome_failure,case_evidence) VALUES (?,?,?,?,?,?)",
++                        (cycle, company, encoded, 0, encoded_failure, encoded_case))
+                     if cursor.rowcount:
+                         remember_title_audit(self.connection, company, payload)
+                 if cursor.rowcount:
+                     self.saved += 1
+                     self.payload_bytes += len(encoded.encode("utf-8"))
++                    return case_evidence
++                # A racing retry retained the original inventory and its evidence.
++                return self.get_case_evidence(cycle, company)
+             finally:
+                 self.checkpoint_seconds += time.monotonic() - started
+ 
+@@ -372,6 +385,18 @@
+         if validated is None:
+             raise ValueError('Durable inventory outcome failure envelope is invalid.')
+         return validated
++
++    def get_case_evidence(self, cycle, company):
++        with self.lock:
++            row = self.connection.execute(
++                "SELECT case_evidence FROM inventories WHERE cycle=? AND company=?", (cycle, company)
++            ).fetchone()
++        if row is None or row[0] is None:
++            return None
++        sample = json.loads(row[0])
++        if not confirmed_page_example(sample) or sample["company_id"] != company:
++            raise ValueError("Invalid durable case evidence.")
++        return sample
+ 
+     def cycles(self, include_blocked=False):
+         with self.lock:
+diff --git a/src/job_search_helper/komatsu.py b/src/job_search_helper/komatsu.py
+--- a/src/job_search_helper/komatsu.py
++++ b/src/job_search_helper/komatsu.py
+@@ -9,7 +9,8 @@
+ from concurrent.futures import ThreadPoolExecutor
+ from html.parser import HTMLParser
+ from urllib.parse import urljoin, urlsplit, urlunsplit
+-from .ats import FetchError, HTTPResponse, HTTPTransport, Inventory, _base, text
++from .ats import FetchError, HTTPResponse, HTTPTransport, Inventory, _base, text, outcome_failure, JOBS2WEB_SHORT_RANGE_CODE
++from .partial_wrapper_evidence import page_example
+ 
+ SOURCE = "https://komatsu.jobs/viewalljobs/"
+ SEARCH = "https://komatsu.jobs/services/recruiting/v1/jobs"
+@@ -68,6 +69,12 @@
+         raise FetchError(status, f"Komatsu public page unavailable: {url}")
+     return r.body.decode("utf-8", "replace")
+ 
++class _RangeMismatch(FetchError):
++    def __init__(self, offset, first, last, total, ids):
++        super().__init__("partial", "Komatsu HTML membership disagreed with its published range.")
++        self.sample = page_example(company_id="COMP-0240", board=SOURCE, offset=offset,
++                                   first=first, last=last, total=total, distinct_ids=ids)
++
+ def _html_page(client, start):
+     url=SOURCE if not start else f"{SOURCE}{start}/"; body=_get(client,url)
+     ranges=re.findall(r"Results\s*<b>\s*(\d+)\s*[–-]\s*(\d+)\s*</b>\s*of\s*<b>\s*(\d+)\s*</b>", body, re.I)
+@@ -80,7 +87,8 @@
+         if not canonical or not ident or not title.strip(): raise FetchError("partial", "Komatsu HTML board published a non-canonical job link.")
+         if ident in seen: raise FetchError("partial", "Komatsu HTML board repeated a posting identity.")
+         seen.add(ident); entries.append((ident,title.strip(),canonical))
+-    if len(entries) != last-first+1 or len(entries) != min(PAGE_SIZE,total-start): raise FetchError("partial", "Komatsu HTML membership disagreed with its published range.")
++    if len(entries) != last-first+1 or len(entries) != min(PAGE_SIZE,total-start):
++        raise _RangeMismatch(start, first, last, total, seen)
+     return total,entries
+ 
+ def _api_key(record):
+@@ -146,5 +154,10 @@
+             row=_base({"id":ident},"SuccessFactors",company_id,company); row.update(title=listed_title or title,url=detail_url,description=description,req_id=ident); return row
+         with ThreadPoolExecutor(max_workers=12) as pool: jobs=list(pool.map(detail,entries))
+         return Inventory("complete",jobs,f"Komatsu: reconciled {len(jobs)} HTML/API postings with canonical full bodies.",SOURCE,"SuccessFactors")
++    except _RangeMismatch as exc:
++        sample = exc.sample if company_id == "COMP-0240" and company.casefold() == "komatsu" else None
++        return Inventory(exc.status, [], exc.reason, SOURCE, "SuccessFactors",
++                         outcome_failure=outcome_failure("pagination_regression", JOBS2WEB_SHORT_RANGE_CODE, evidence=sample) if sample else None,
++                         case_evidence=sample)
+     except FetchError as exc: return Inventory(exc.status,[],exc.reason,SOURCE,"SuccessFactors")
+     except (AttributeError,TypeError,ValueError): return Inventory("partial",[],"Komatsu public schema validation failed.",SOURCE,"SuccessFactors")
+diff --git a/src/job_search_helper/local_pipeline.py b/src/job_search_helper/local_pipeline.py
+--- a/src/job_search_helper/local_pipeline.py
++++ b/src/job_search_helper/local_pipeline.py
+@@ -360,7 +360,7 @@
+             # Installed configuration is cycle-owned admission evidence only.
+             # It must never enter the frozen F6 final/plan/receipt bytes.
+             final = {k: v for k, v in local_item.items()
+-                     if k not in {'jobs', 'outcome_failure', 'wrapper_observation_sha256', 'installed_source_configuration',
++                     if k not in {'jobs', 'outcome_failure', 'case_evidence', 'wrapper_observation_sha256', 'installed_source_configuration',
+                                   'source_configuration_mapping_fact',
+                                   'source_configuration_defect',
+                                   'source_configuration_qualification_evidence',
+@@ -725,6 +725,7 @@
+                 continue
+             item['stage'] = 'queued'
+             item.pop('outcome_failure', None)
++            item.pop('case_evidence', None)
+             from .company_repair_checkpoint import FIELD, ZERO_FIELD, PUBLICATION_FIELD
+             for companion in (FIELD, ZERO_FIELD, PUBLICATION_FIELD):
+                 item.pop(companion, None)
+@@ -774,12 +775,12 @@
+             # The owning worker alone publishes the assembled inventory. A
+             # durability failure must propagate rather than replace its result.
+             failure = validate_outcome_failure(result.outcome_failure)
+-            self.inbox.save(self.cid, cid, inventory_payload(result, company),
+-                            outcome_failure=failure)
++            case_evidence = self.inbox.save(self.cid, cid, inventory_payload(result, company),
++                                            outcome_failure=failure, case_evidence=result.case_evidence)
+             self.refresh_queue_status()
+             # The envelope is durably stored beside, but not inside, the F6
+             # inbox payload. The queue item remains only a live handoff.
+-            completed.put((cid, failure, result.verified_zero))
++            completed.put((cid, failure, result.verified_zero, case_evidence))
+             self.dashboard.worker_handoff(
+                 slot, company['Company'], len(result.jobs), status=result.status,
+                 pending_urls=len(result.browser_pending_urls),
+@@ -818,10 +819,11 @@
+                 try:
+                     completed_item = completed.get(timeout=.1)
+                     if isinstance(completed_item, tuple):
+-                        cid, failure, verified_zero = completed_item
++                        cid, failure, verified_zero, case_evidence = completed_item
+                         fresh_handoff = True
+                     else:
+                         cid, failure = completed_item, None
++                        case_evidence = self.inbox.get_case_evidence(self.cid, cid)
+                         fresh_handoff = False
+                 except Empty:
+                     if all(f.done() for f in workers):
+@@ -834,6 +836,10 @@
+                 else:
+                     handled.add(cid)
+                     item = self.cycle['companies'][cid]
++                    if case_evidence is not None:
++                        item['case_evidence'] = case_evidence
++                    else:
++                        item.pop('case_evidence', None)
+                     if fresh_handoff:
+                         if failure is not None:
+                             item['outcome_failure'] = failure
+diff --git a/src/job_search_helper/oracle.py b/src/job_search_helper/oracle.py
+--- a/src/job_search_helper/oracle.py
++++ b/src/job_search_helper/oracle.py
+@@ -2,10 +2,12 @@
+ from __future__ import annotations
+ 
+ import re
++import hashlib
++import json
+ from concurrent.futures import ThreadPoolExecutor
+ from urllib.parse import urlencode, urlsplit
+ 
+-from .ats import FetchError, Inventory, _base, _json, is_oracle_host, text
++from .ats import FetchError, Inventory, _base, _json, is_oracle_host, text, outcome_failure, ORACLE_LISTING_DETAIL_CODE
+ from .discovery import CareersTransport
+ 
+ 
+@@ -239,6 +241,30 @@
+     return localized
+ 
+ 
++def _listing_detail_witness(item):
++    # Only public role-specific external text, never a short teaser or
++    # corporate boilerplate. Hash the actual fields and title, not raw text.
++    if not isinstance(item, dict):
++        return None
++    title = text(item.get("Title"))
++    fields = tuple((key, text(item.get(key))) for key in EXTERNAL_FIELDS
++                   if text(item.get(key)))
++    if not title or not fields:
++        return None
++    encoded = json.dumps([title, fields], ensure_ascii=False, separators=(",", ":")).encode()
++    return title, hashlib.sha256(encoded).hexdigest()
++
++
++def _detail_gap(data, ident, listing):
++    items = data.get("items") if isinstance(data, dict) else None
++    if not listing or not isinstance(items, list) or len(items) != 1:
++        return False
++    detail = items[0]
++    return (isinstance(detail, dict) and str(detail.get("Id", "")) == ident
++            and text(detail.get("Title")) == listing[0]
++            and not any(text(detail.get(field)) for field in EXTERNAL_FIELDS))
++
++
+ def fetch_oracle(ats: str, careers_url: str, company_id: str, company: str, transport, discovery_transport=None) -> Inventory:
+     if not supports_oracle(ats, careers_url):
+         return Inventory("unsupported", reason="Provide a verified public Oracle Candidate Experience site URL.", source_url=careers_url)
+@@ -257,6 +283,7 @@
+                         and configured == "oracle fusion" and careers_url == _TI_SOURCE
+                         and p.hostname == "edbz.fa.us2.oraclecloud.com" and site == "CX")
+         seen, expected, identifiers, page_snapshots = set(), None, [], {}
++        listing_witnesses = {}
+         for page in range(MAX_PAGES):
+             offset = page * PAGE_SIZE
+             finder = f"findReqs;siteNumber={site},facetsList=NONE,limit={PAGE_SIZE},offset={offset},sortBy=POSTING_DATES_DESC"
+@@ -274,6 +301,7 @@
+                 if not valid_identifier or ident in seen:
+                     raise FetchError("partial", "Oracle listing has a missing or repeated job identifier.")
+                 seen.add(ident); ids.append(ident); identifiers.append(ident)
++                listing_witnesses[ident] = _listing_detail_witness(item)
+             page_snapshots[offset] = (total, ids)
+             if len(identifiers) == expected:
+                 break
+@@ -288,13 +316,19 @@
+             try:
+                 data = _json(detail, transport)
+                 data = _localized_oceaneering(data, ident, detail, transport, p.hostname, site)
+-                return _detail(data, ident, company_id, company, source), None
++                gap = _detail_gap(data, ident, listing_witnesses.get(ident))
++                if gap:
++                    return None, FetchError("partial", "Posting " + ident + ": Oracle detail lacks external sections present in its verified listing."), ident
++                return _detail(data, ident, company_id, company, source), None, None
+             except FetchError as error:
+-                return None, FetchError(error.status, 'Posting ' + ident + ': ' + error.reason)
++                return None, FetchError(error.status, 'Posting ' + ident + ': ' + error.reason), None
+ 
+         with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
+             details = list(pool.map(detail_for, identifiers))
+-        for row, error in details:
++        affected = set()
++        for row, error, gap_ident in details:
++            if gap_ident:
++                affected.add(gap_ident)
+             if error is not None:
+                 if error.status == "blocked":
+                     raise error
+@@ -307,8 +341,24 @@
+             total, rows = _page(_json(check, transport), offset)
+             if (total, [str(row.get('Id', '')) for row in rows]) != snapshot:
+                 raise FetchError("partial", "Oracle inventory changed during the scan.")
++            # Reconfirm the same posting's external fields from the normal
++            # final listing reread; a changed field is not defect evidence.
++            for entry in rows:
++                ident = str(entry.get("Id", ""))
++                if ident in affected and _listing_detail_witness(entry) != listing_witnesses[ident]:
++                    affected.discard(ident)
+         if issues or len(jobs) != expected:
+-            return Inventory("partial", jobs, " ".join(dict.fromkeys(issues + ["Oracle normalized posting count does not match the inventory count."])), source)
++            failure = None
++            if affected and re.fullmatch(r"COMP-[0-9]{4,}", company_id) and expected <= 4000:
++                identity = hashlib.sha256(json.dumps(sorted(
++                    (ident, listing_witnesses[ident][1]) for ident in affected
++                ), separators=(",", ":")).encode()).hexdigest()
++                failure = outcome_failure("full_description_regression", ORACLE_LISTING_DETAIL_CODE, evidence={
++                    "company_id": company_id, "board": source, "site": site,
++                    "advertised_total": expected, "affected_count": len(affected),
++                    "affected_identity_sha256": identity, "stable_listing": True})
++            return Inventory("partial", jobs, " ".join(dict.fromkeys(issues + ["Oracle normalized posting count does not match the inventory count."])), source,
++                             outcome_failure=failure)
+         return Inventory("complete", jobs, f"Oracle Fusion: retrieved {len(jobs)} full postings in {page + 1} listing pages.", source)
+     except FetchError as error:
+         return Inventory("partial" if jobs else error.status, jobs, error.reason, source)
+diff --git a/src/job_search_helper/ordinary_wrapper_queue.py b/src/job_search_helper/ordinary_wrapper_queue.py
+--- a/src/job_search_helper/ordinary_wrapper_queue.py
++++ b/src/job_search_helper/ordinary_wrapper_queue.py
+@@ -1,4 +1,5 @@
+ """Index producer-stamped engineering observations in the scraper checkpoint transaction."""
++from collections import Counter
+ import json
+ import re
+ 
+@@ -32,3 +33,43 @@
+     row = db.execute("""SELECT observation_sha256,request FROM ordinary_wrapper_requests
+         WHERE cycle_id=? AND company_id=? AND source_revision=? AND failure_fingerprint=?""", identity).fetchone()
+     return row is not None and row[0] == observation and json.loads(row[1]) == request
++
++
++def current_company_controls(connection):
++    """Project unique local companies and claim presence without returning claim values."""
++    fields = ('Company ID', 'Company', 'Company Status', 'Official Careers URL', 'ATS / Source',
++              'Scan State', 'Automatic Retry?', 'Active Cycle ID')
++    claims = ('Claimed By', 'Claim Token', 'Claim Expires At')
++    columns = ['json_extract(data, ?)'] * len(fields)
++    columns += ["coalesce(json_extract(data, ?), '') != ''"] * len(claims)
++    headers = fields + claims
++    paths = [f'$."{field}"' for field in headers]
++    rows = connection.execute(
++        "SELECT " + ", ".join(columns) + " FROM records WHERE tab='Companies' LIMIT 2001",
++        paths,
++    ).fetchall()
++    if len(rows) > 2000:
++        raise ValueError('Company projection exceeds its bound')
++    counts = Counter(str(row[0] or '').strip().casefold() for row in rows)
++    return {row[0]: dict(zip(headers, row)) for row in rows
++            if row[0] and counts[str(row[0]).strip().casefold()] == 1}
++
++
++def read_partial_cases(db, *, companies=None, request_id=None):
++    """Read retained case history and apply the current local ownership/source controls."""
++    from .partial_wrapper_intake import read_cases
++
++    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial_wrapper_cases'").fetchone():
++        return []
++    return read_cases(db, current_companies=companies, request_id=request_id)
++
++
++def linked_engineering_requests(db, request_ids, *, companies):
++    """Resolve public request IDs, retaining each company's separate occurrence evidence."""
++    results = []
++    for request_id in sorted(request_ids):
++        members = read_partial_cases(db, companies=companies, request_id=request_id)
++        # A held request remains traceable through read_partial_cases.
++        if any(member['status'] == 'request' for member in members):
++            results.append({'request_id': request_id, 'cases': members})
++    return results
+diff --git a/src/job_search_helper/partial_wrapper_evidence.py b/src/job_search_helper/partial_wrapper_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/src/job_search_helper/partial_wrapper_evidence.py
+@@ -0,0 +1,146 @@
++"""Bounded evidence for a specific rejected Jobs2Web HTML listing shape."""
++
++from hashlib import sha256
++import json
++import re
++
++from .company_repair_checkpoint import SAVED_PARTIAL_REF, project_saved_partial
++
++
++PAGE_CODE = "jobs2web_short_complete_listing_range"
++KOMATSU_OPERATION = "komatsu-html/jobTitle-link/fixed-50-row-page/v1"
++SHARED_OPERATION = "successfactors-html/jobTitle-link/fixed-25-row-page/v1"
++# Exact, reviewed dispatch paths for these two parser implementations. The
++# public board and employer name themselves come from the existing route map.
++_ROUTES = {
++    "COMP-0240": (KOMATSU_OPERATION, 50),
++    "COMP-0120": (SHARED_OPERATION, 25),
++    "COMP-0146": (SHARED_OPERATION, 25),
++}
++_SHA = re.compile(r"[a-f0-9]{64}")
++_COMPANY = re.compile(r"COMP-[0-9]{4,}")
++_NUMBERS = {"offset", "first", "last", "total", "distinct_count"}
++_SAMPLE = _NUMBERS | {"board", "company_id", "operation", "card_aliases"}
++_ENVELOPE = {"company_id", "source_revision", "checkpoint_ref", "sample"}
++
++
++def _digest(value):
++    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++    return sha256(raw.encode()).hexdigest()
++
++
++def _matches(pattern, value):
++    return isinstance(value, str) and pattern.fullmatch(value) is not None
++
++
++def page_example(*, company_id, board, offset, first, last, total, distinct_ids, operation=KOMATSU_OPERATION):
++    """Keep only the validated range and source-specific anonymized ID shape."""
++    if (not isinstance(distinct_ids, (list, tuple, set, frozenset))
++            or not 0 < len(distinct_ids) < 50
++            or any(not isinstance(ident, str) or not re.fullmatch(r"[0-9]{3,25}", ident) for ident in distinct_ids)
++            or len(set(distinct_ids)) != len(distinct_ids)):
++        return None
++    aliases = sorted(str(10**18 + int(_digest([board, ident])[:15], 16)) for ident in distinct_ids)
++    sample = {
++        "company_id": company_id, "board": board, "operation": operation,
++        "offset": offset, "first": first, "last": last, "total": total,
++        "distinct_count": len(distinct_ids), "card_aliases": aliases,
++    }
++    return sample if confirmed_page_example(sample) else None
++
++
++def confirmed_page_example(sample):
++    """The page's distinct canonical IDs fill its range, but the parser demands more.
++
++    A changing total, an unvisited next page, or fewer parsed IDs than the
++    published range alone cannot establish this particular defect.
++    """
++    if (type(sample) is not dict or set(sample) != _SAMPLE
++            or not _matches(_COMPANY, sample["company_id"]) or sample["company_id"] not in _ROUTES
++            or any(type(sample[key]) is not int for key in _NUMBERS)):
++        return False
++    from .company_sources import REPAIRS
++    operation, width = _ROUTES[sample["company_id"]]
++    if sample["operation"] != operation or sample["board"] != REPAIRS[sample["company_id"]]["url"]:
++        return False
++    aliases = sample["card_aliases"]
++    if (type(aliases) is not list or not 0 < len(aliases) == sample["distinct_count"] < width
++            or any(not isinstance(ident, str) or not re.fullmatch(r"[0-9]{19}", ident) for ident in aliases)
++            or sorted(set(aliases)) != aliases):
++        return False
++    offset, first, last, total = (sample[k] for k in ("offset", "first", "last", "total"))
++    return (0 <= offset < 100 * width and offset % width == 0 and 0 < first == offset + 1 <= last < total
++            and total <= 1_000_000 and sample["distinct_count"] == last - first + 1
++            and sample["distinct_count"] < min(width, total - offset))
++
++
++def _reproduces(sample):
++    """Replay this bounded structural example against its actual listing parser."""
++    from .ats import FetchError, HTTPResponse
++    from .komatsu import _html_page, _RangeMismatch
++    from .successfactors import _listing
++
++    header = f"Results <b>{sample['first']} – {sample['last']}</b> of <b>{sample['total']}</b>"
++    links = "".join(f'<a class="jobTitle-link" href="/job/role/{ident}/">Role</a>'
++                    for ident in sample["card_aliases"])
++
++    class Page:
++        def get(self, url):
++            return HTTPResponse(200, (header + links).encode())
++
++    try:
++        if sample["operation"] == KOMATSU_OPERATION:
++            _html_page(Page(), sample["offset"])
++        else:
++            _listing(Page(), sample["board"], sample["offset"], company_id=sample["company_id"])
++    except FetchError as exc:
++        replay = exc.sample if isinstance(exc, _RangeMismatch) else getattr(exc, "case_evidence", None)
++        return (confirmed_page_example(replay)
++                and all(replay[key] == sample[key] for key in _SAMPLE - {"card_aliases"}))
++    return False
++
++
++def verified_defect(evidence, *, company_id, source_revision, checkpoint_ref):
++    """Verify a scoped artifact obtained from the native binder or trusted investigator.
++
++    The evidence ID detects substitution after capture. Permission to supply
++    an investigation artifact and current queue admission belong to the caller.
++    """
++    if (type(evidence) is not dict or set(evidence) != _ENVELOPE | {"evidence_id"}
++            or not _matches(_COMPANY, company_id) or not _matches(_SHA, source_revision)
++            or not isinstance(checkpoint_ref, str) or not checkpoint_ref.startswith(SAVED_PARTIAL_REF)
++            or not _matches(_SHA, checkpoint_ref[len(SAVED_PARTIAL_REF):])
++            or evidence["company_id"] != company_id or evidence["source_revision"] != source_revision
++            or evidence["checkpoint_ref"] != checkpoint_ref or not confirmed_page_example(evidence["sample"])
++            or evidence["sample"]["company_id"] != company_id
++            or evidence["evidence_id"] != _digest({k: evidence[k] for k in _ENVELOPE})):
++        return None
++    return _digest([PAGE_CODE, evidence["sample"]["operation"]])
++
++
++def bind_supplied_evidence(cycle, company_id, item, sample):
++    """Attach a trusted, employer-specific example to an exact native occurrence."""
++    if not confirmed_page_example(sample) or sample["company_id"] != company_id:
++        return None
++    projection, _, ref = project_saved_partial(cycle, company_id, item)
++    if (projection is None or item.get("ats") != "SuccessFactors"
++            or projection["source_url"] != sample["board"]):
++        return None
++    from .company_repair_shadow import _frozen_company
++    from .company_sources import REPAIRS, repair_source
++    try:
++        row = _frozen_company(company_id, item, {})
++    except ValueError:
++        return None
++    _, board, _ = repair_source(row["ATS / Source"], row["Official Careers URL"], company_id, row["Company"])
++    if row["Company"] != REPAIRS[company_id]["company"] or board != sample["board"] or not _reproduces(sample):
++        return None
++    evidence = {"company_id": company_id, "source_revision": item["outcome_source_revision"],
++                "checkpoint_ref": ref, "sample": dict(sample)}
++    evidence["evidence_id"] = _digest(evidence)
++    return evidence
++
++
++def bind_checkpoint_evidence(cycle, company_id, item):
++    """Read the direct producer's sample only after its native checkpoint verifies."""
++    return bind_supplied_evidence(cycle, company_id, item, item.get("case_evidence"))
+diff --git a/src/job_search_helper/partial_wrapper_intake.py b/src/job_search_helper/partial_wrapper_intake.py
+new file mode 100644
+--- /dev/null
++++ b/src/job_search_helper/partial_wrapper_intake.py
+@@ -0,0 +1,351 @@
++"""Account for saved ordinary partials and evidence-backed repair requests.
++
++All writes use the caller's State database and transaction. These records
++carry no scheduler or publication authority.
++"""
++from datetime import datetime
++import hashlib
++import json
++import re
++
++from .ats import validate_outcome_failure
++from .company_events import source_revision
++from .company_repair_checkpoint import project_saved_partial
++from .company_repair_shadow import _frozen_company
++from .ordinary_wrapper_queue import present
++from .partial_wrapper_evidence import bind_checkpoint_evidence, bind_supplied_evidence, verified_defect
++from .wrapper_handoff import CYCLE_ID, WRAPPER_CATEGORIES, wrapper_request_facts
++
++
++_REASONS = {
++    'existing_request': 'The scraper already recorded a repair request for this failure.',
++    'verified_defect': 'A saved listing example shows which page-size check rejected the published range.',
++    'inspect_details': 'Which pending links were attempted, and what prevented collection of a verified posting?',
++    'inspect_listing': 'Where did listing discovery stop, and what evidence identifies the next listing page?',
++    'inspect_coverage': 'Which part of the employer listing or job detail was incomplete?',
++    'missing_source': 'The saved result lacks verified employer and source information.',
++    'missing_checkpoint': 'The saved collection checkpoint is missing or does not verify.',
++    'access': 'The saved source observation records an access restriction.',
++    'transport': 'The saved source observation records a temporary connection failure.',
++    'unconfirmed_request': 'The original repair request and its saved producer evidence could not be matched.',
++    'unavailable': 'Current company controls could not be verified.',
++    'claimed': 'Another owner has a claim on this company.',
++    'manual_hold': 'The company is on manual hold.',
++    'source_changed': 'The current employer, active status or configured source differs from the saved observation.',
++    'later_cycle': 'The current company points to another scan. The saved issue needs current evidence.',
++}
++_HOLDS = set(_REASONS) - {'existing_request', 'verified_defect', 'inspect_details', 'inspect_listing', 'inspect_coverage'}
++_SPECIAL = ('company_event', 'operator_request', 'repair_retry', 'temporary_retry',
++            'recovery_pause', 'retained_work_exception', 'selected_retry_reservation_sha256')
++
++
++def _digest(value):
++    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
++    return hashlib.sha256(encoded.encode()).hexdigest()
++
++
++def install(db):
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_cases(
++        case_id TEXT PRIMARY KEY, company_id TEXT NOT NULL, company TEXT NOT NULL,
++        source_revision TEXT NOT NULL, configured_source TEXT NOT NULL,
++        status TEXT NOT NULL, reason_code TEXT NOT NULL, request_id TEXT, request TEXT)""")
++    db.execute("""CREATE INDEX IF NOT EXISTS partial_wrapper_case_request
++        ON partial_wrapper_cases(request_id)""")
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_occurrences(
++        cycle_id TEXT NOT NULL, company_id TEXT NOT NULL, case_id TEXT NOT NULL,
++        observed_at TEXT NOT NULL, checkpoint_ref TEXT, evidence_id TEXT,
++        producer_evidence TEXT, native_request TEXT, evidence_origin TEXT, PRIMARY KEY(cycle_id,company_id))""")
++    db.execute("""CREATE INDEX IF NOT EXISTS partial_wrapper_occurrence_case
++        ON partial_wrapper_occurrences(case_id)""")
++    db.execute("""CREATE TABLE IF NOT EXISTS partial_wrapper_requests(
++        request_id TEXT PRIMARY KEY, defect_key TEXT NOT NULL UNIQUE)""")
++
++
++def is_ordinary_terminal(cycle):
++    cycle_id, members = cycle.get('id'), cycle.get('companies')
++    if (not isinstance(cycle_id, str) or not CYCLE_ID.fullmatch(cycle_id)
++            or cycle.get('status') not in {'Complete', 'Complete with exceptions'}
++            or not isinstance(members, dict) or not members or not cycle.get('completed_at')
++            or any(cycle.get(k) is not None for k in _SPECIAL)
++            or any(not isinstance(v, dict) or v.get('stage') not in
++                   {'complete','partial','blocked','failed','unsupported','paused'} for v in members.values())):
++        return False
++    request = cycle.get('start_request_id')
++    if not isinstance(request, str):
++        return False
++    if cycle.get('all') is True:
++        return request.startswith('start-')
++    return (cycle.get('all') is False and len(members) == 1
++            and re.fullmatch(r'ordinary-scoped:[A-Za-z0-9][A-Za-z0-9._-]{0,80}', request) is not None)
++
++
++def _controls(company, name, revision, configured_source, row, cycles):
++    if not isinstance(row, dict) or row.get('Company ID') != company:
++        return 'unavailable'
++    if (row.get('Company') != name or row.get('Official Careers URL') != configured_source
++            or str(row.get('Company Status', '')).strip().casefold() != 'active'
++            or source_revision(row) != revision):
++        return 'source_changed'
++    if any(row.get(key) for key in ('Claimed By', 'Claim Token', 'Claim Expires At')):
++        return 'claimed'
++    if str(row.get('Scan State', '')).strip().casefold() == 'blocked / manual review':
++        return 'manual_hold'
++    if row.get('Active Cycle ID') and row['Active Cycle ID'] not in cycles:
++        return 'later_cycle'
++    return None
++
++
++def _company(rows, cid):
++    return rows(cid) if callable(rows) else rows.get(cid)
++
++
++def _symptom(item):
++    # Save no raw text. Strip variable replay noise while keeping the failed
++    # operation distinct (e.g. a missing listing total vs. a missing detail).
++    text = str(item.get('reason') or '').casefold()
++    text = re.sub(r'https?://[^\s]+', ' <url> ', text)
++    text = re.sub(r'verified company source repair:\s*<url>\s*[.]?', '', text)
++    text = re.sub(r'direct fetch returned (?:partial|unsupported|failed|blocked):\s*', '', text)
++    text = re.sub(r'\bhttp\s+(\d{3})\b', lambda m: 'http_' + m[1], text)
++    text = re.sub(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{16,}\b', '<id>', text)
++    text = re.sub(r'\b\d+(?:[.,]\d+)*\b', '#', text)
++    return ' '.join(text.split()).strip('. ')
++
++
++def _case_identity(cid, item, native, failure):
++    if native is not None:
++        symptom = ['native', native['failure_fingerprint']]
++    elif failure:
++        symptom = [item.get('source_url'), failure['category'], failure['evidence_code']]
++    else:
++        symptom = [item.get('ats'), item.get('source_url'), _symptom(item)]
++    return 'PWC-' + _digest([cid, item.get('company'), item.get('outcome_source_revision'), symptom])
++
++
++def _disposition(frozen, ref, native, item, failure):
++    if not frozen:
++        return 'missing_source'
++    if not ref or item.get('locally_processed') is not True:
++        return 'missing_checkpoint'
++    if native:
++        return 'existing_request'
++    if failure:
++        if failure['category'] == 'access_denied':
++            return 'access'
++        if failure['category'] == 'temporary_transport':
++            return 'transport'
++        if failure['category'] in WRAPPER_CATEGORIES:
++            return 'unconfirmed_request'
++    # An explicit restriction or transport error is enough to hold work;
++    # free-form text can never establish a coding request.
++    message = str(item.get('reason') or '')
++    if re.search(r'\b(?:http (?:401|403)|access (?:was )?denied|human verification|captcha)\b', message, re.I):
++        return 'access'
++    if re.search(r'\b(?:http 429|timed out|network/timeout failure|tls verification or connection failed)\b',
++                 message, re.I):
++        return 'transport'
++    if item.get('browser_pending_urls'):
++        return 'inspect_details'
++    return 'inspect_listing' if item.get('browser_discovery_incomplete') else 'inspect_coverage'
++
++
++def _status(reason):
++    if reason in _HOLDS:
++        return 'hold'
++    return 'request' if reason in {'existing_request', 'verified_defect'} else 'investigation'
++
++
++def _promote(db, case_id, evidence, cid, revision, ref):
++    key = verified_defect(evidence, company_id=cid, source_revision=revision, checkpoint_ref=ref)
++    if not key:
++        return None
++    request_id = 'PWR-' + key
++    # Acquire the existing case first. A held, owned, or previously linked
++    # investigation can never create another group or change its linkage.
++    changed = db.execute("""UPDATE partial_wrapper_cases
++        SET status='request', reason_code='verified_defect', request_id=?
++        WHERE case_id=? AND status='investigation' AND request_id IS NULL""", (request_id, case_id))
++    if changed.rowcount:
++        db.execute("""INSERT INTO partial_wrapper_requests VALUES (?,?)
++            ON CONFLICT(request_id) DO NOTHING""", (request_id, key))
++    return request_id if changed.rowcount else None
++
++
++def record_cycle(db, cycle, *, current_companies=None):
++    """Record each terminal partial once in the transaction saving this native cycle."""
++    if not is_ordinary_terminal(cycle):
++        return 0
++    count = 0
++    for cid, item in cycle['companies'].items():
++        if not isinstance(item, dict) or item.get('stage') != 'partial':
++            continue
++        previous = db.execute("""SELECT 1 FROM partial_wrapper_occurrences
++            WHERE cycle_id=? AND company_id=?""", (cycle['id'], cid)).fetchone()
++        if previous:
++            continue
++        try:
++            frozen = _frozen_company(cid, item, {})
++        except (TypeError, ValueError):
++            frozen = None
++        _, _, ref = project_saved_partial(cycle, cid, item)
++        native = wrapper_request_facts(cycle, frozen) if frozen else None
++        if native and not present(db, native, item.get('wrapper_observation_sha256')):
++            native = None
++        failure = validate_outcome_failure(item.get('outcome_failure'))
++        case_id = _case_identity(cid, item, native, failure)
++        reason = _disposition(frozen, ref, native, item, failure)
++        revision = item.get('outcome_source_revision') or ''
++        name = item.get('company') or ''
++        source = item.get('requested_url') or ''
++        control = 'unavailable' if current_companies is None else _controls(
++            cid, name, revision, source, _company(current_companies, cid), {cycle['id']})
++        # Preserve a hold actually observed at collection. A later active
++        # cycle is a read-time freshness fact, not a permanent hold on a case.
++        if control in {'claimed', 'manual_hold'} and reason not in _HOLDS and not native:
++            reason = control
++        native_id = None
++        if native:
++            native_id = 'NATIVE-' + _digest([cid, revision, native['failure_fingerprint']])
++        native_json = json.dumps(native, sort_keys=True) if native else None
++        db.execute("""INSERT INTO partial_wrapper_cases VALUES (?,?,?,?,?,?,?,?,?)
++            ON CONFLICT(case_id) DO NOTHING""",
++            (case_id, cid, name, revision, source, _status(reason), reason, native_id, native_json))
++        evidence = bind_checkpoint_evidence(cycle, cid, item) if frozen and ref else None
++        evidence_id = evidence['evidence_id'] if evidence else None
++        if native:
++            evidence_id = item['wrapper_observation_sha256']
++        db.execute("""INSERT INTO partial_wrapper_occurrences VALUES (?,?,?,?,?,?,?,?,?)""",
++                   (cycle['id'], cid, case_id, item.get('fetched_at') or cycle['completed_at'],
++                    ref, evidence_id, json.dumps(evidence, sort_keys=True) if evidence else None, native_json, None))
++        if reason in {'manual_hold', 'claimed'}:
++            db.execute("""UPDATE partial_wrapper_cases SET status='hold',reason_code=?
++                WHERE case_id=? AND status='investigation'""", (reason, case_id))
++        if evidence and not control and reason not in _HOLDS:
++            _promote(db, case_id, evidence, cid, revision, ref)
++        count += 1
++    return count
++
++
++def supply_evidence(db, case_id, cycle_id, *, current_company, evidence_cycle_id=None):
++    """Attach an authentic producer example to an existing investigation.
++
++    A later saved observation may supply new evidence for the original
++    occurrence. Preserve its independent origin and leave native cycles intact.
++    """
++    db.execute('SAVEPOINT supply_partial_wrapper_evidence')
++    try:
++        result = _supply_evidence(db, case_id, cycle_id, current_company, evidence_cycle_id or cycle_id)
++    except BaseException:
++        db.execute('ROLLBACK TO supply_partial_wrapper_evidence')
++        raise
++    finally:
++        db.execute('RELEASE supply_partial_wrapper_evidence')
++    return result
++
++
++def _supply_evidence(db, case_id, cycle_id, current_company, evidence_cycle_id):
++    """Promote using evidence sealed in this case's specified native occurrence.
++
++    The caller supplies identifiers and current controls. We reread the
++    actual saved cycle, verifying its checkpoint and the originating case.
++    An arbitrary evidence dictionary or self-declared digest grants no authority.
++    """
++    row = db.execute("""SELECT c.company_id,c.company,c.source_revision,c.configured_source,
++        c.status,c.request_id,o.checkpoint_ref,o.evidence_id,o.evidence_origin,s.data
++        FROM partial_wrapper_cases c JOIN partial_wrapper_occurrences o USING(case_id)
++        JOIN cycles s ON s.id=o.cycle_id WHERE c.case_id=? AND o.cycle_id=?""",
++        (case_id, cycle_id)).fetchone()
++    if not row:
++        return None
++    cid, name, revision, source, status, request_id, ref, evidence_id, origin_json, data = row
++    if _controls(cid, name, revision, source, current_company, {evidence_cycle_id}):
++        return None
++    if status == 'request' and request_id and request_id.startswith('PWR-') and evidence_id:
++        origin_cycle = json.loads(origin_json)['cycle_id'] if origin_json else cycle_id
++        return request_id if evidence_cycle_id == origin_cycle else None
++    if status != 'investigation' or request_id:
++        return None
++    cycle = json.loads(data)
++    if cycle.get('id') != cycle_id or not is_ordinary_terminal(cycle):
++        return None
++    item = cycle['companies'].get(cid)
++    if not item or item.get('stage') != 'partial':
++        return None
++    if evidence_cycle_id == cycle_id:
++        evidence = bind_checkpoint_evidence(cycle, cid, item)
++        if not evidence or evidence['evidence_id'] != evidence_id:
++            return None
++        return _promote(db, case_id, evidence, cid, revision, ref)
++
++    saved = db.execute('SELECT data FROM cycles WHERE id=?', (evidence_cycle_id,)).fetchone()
++    if saved is None or evidence_id is not None:
++        return None
++    donor = json.loads(saved[0])
++    if not is_ordinary_terminal(donor) or donor.get('id') != evidence_cycle_id:
++        return None
++    observed = donor['companies'].get(cid)
++    if (not isinstance(observed, dict) or observed.get('stage') != 'partial'
++            or observed.get('locally_processed') is not True
++            or _case_identity(cid, observed, None, validate_outcome_failure(observed.get('outcome_failure'))) != case_id):
++        return None
++    try:
++        target_time = datetime.fromisoformat(item['fetched_at'].replace('Z', '+00:00'))
++        donor_time = datetime.fromisoformat(observed['fetched_at'].replace('Z', '+00:00'))
++        if target_time.tzinfo is None or donor_time.tzinfo is None or donor_time <= target_time:
++            return None
++    except (AttributeError, KeyError, TypeError, ValueError):
++        return None
++    original = bind_checkpoint_evidence(donor, cid, observed)
++    if not original or original['source_revision'] != revision:
++        return None
++    evidence = bind_supplied_evidence(cycle, cid, item, original['sample'])
++    if not evidence or evidence['checkpoint_ref'] != ref:
++        return None
++    linked = _promote(db, case_id, evidence, cid, revision, ref)
++    if linked:
++        origin = {'cycle_id': evidence_cycle_id, 'checkpoint_ref': original['checkpoint_ref'],
++                  'evidence_id': original['evidence_id']}
++        db.execute('''UPDATE partial_wrapper_occurrences SET evidence_id=?,producer_evidence=?,evidence_origin=?
++            WHERE case_id=? AND cycle_id=?''',
++            (evidence['evidence_id'], json.dumps(evidence, sort_keys=True), json.dumps(origin, sort_keys=True),
++             case_id, cycle_id))
++    return linked
++
++
++def read_cases(db, *, cycle_id=None, company_id=None, request_id=None, current_companies=None):
++    """Return selected cases with their complete occurrence and evidence history."""
++    where, args = [], []
++    if cycle_id is not None:
++        where.append('c.case_id IN (SELECT case_id FROM partial_wrapper_occurrences WHERE cycle_id=?)')
++        args.append(cycle_id)
++    for column, value in (('company_id', company_id), ('request_id', request_id)):
++        if value is not None:
++            where.append('c.' + column + '=?')
++            args.append(value)
++    sql = """SELECT c.case_id,c.company_id,c.company,c.source_revision,c.configured_source,
++        c.status,c.reason_code,c.request_id,c.request,
++        o.cycle_id,o.observed_at,o.checkpoint_ref,o.evidence_id,o.producer_evidence,o.native_request,o.evidence_origin
++        FROM partial_wrapper_cases c JOIN partial_wrapper_occurrences o USING(case_id)"""
++    if where:
++        sql += ' WHERE ' + ' AND '.join(where)
++    cases = {}
++    for (case_id, cid, name, revision, source, status, code, rid, request, cycle, stamp, ref,
++         evidence_id, evidence, native, origin) in db.execute(sql + ' ORDER BY c.case_id,o.observed_at,o.cycle_id', args):
++        if case_id not in cases:
++            cases[case_id] = dict(case_id=case_id, company_id=cid, company=name, source_revision=revision,
++                                  status=status, reason_code=code, reason=_REASONS[code], request_id=rid,
++                                  request=json.loads(request) if request else None, configured_source=source,
++                                  controls_checked=current_companies is not None, occurrences=[])
++        cases[case_id]['occurrences'].append(dict(
++            occurrence_id=f'{cycle}/{cid}', cycle_id=cycle, observed_at=stamp, checkpoint_ref=ref,
++            evidence_id=evidence_id, evidence=json.loads(evidence) if evidence else None,
++            evidence_origin=json.loads(origin) if origin else None,
++            request=json.loads(native) if native else None))
++    if current_companies is not None:
++        for case in cases.values():
++            code = _controls(case['company_id'], case['company'], case['source_revision'], case['configured_source'],
++                             _company(current_companies, case['company_id']),
++                             {o['cycle_id'] for o in case['occurrences']})
++            if code and case['status'] != 'hold':
++                case.update(status='hold', reason_code=code, reason=_REASONS[code])
++    return list(cases.values())
+diff --git a/src/job_search_helper/successfactors.py b/src/job_search_helper/successfactors.py
+--- a/src/job_search_helper/successfactors.py
++++ b/src/job_search_helper/successfactors.py
+@@ -16,6 +16,8 @@
+     FetchError, Inventory, _base, outcome_failure, text,
+ )
+ from .discovery import CareersTransport, public_careers_url
++from .partial_wrapper_evidence import SHARED_OPERATION, page_example
++from .ats import JOBS2WEB_SHORT_RANGE_CODE
+ 
+ ABACO_SOURCE = "https://jobs.ametek.com/go/Abaco/8908500/?q=&sortColumn=referencedate&sortDirection=desc"
+ KOMATSU_SOURCE = "https://komatsu.jobs/viewalljobs/"
+@@ -228,7 +230,8 @@
+     })
+ 
+ 
+-def _listing(client, source, start, *, qualify_range=False, strict=False, page_size=PAGE_SIZE, adaptive=False):
++def _listing(client, source, start, *, qualify_range=False, strict=False, page_size=PAGE_SIZE, adaptive=False,
++             company_id=None):
+     # Jobs2Web boards are not uniform.  Leonardo DRS publishes its offset as
+     # a path segment (``.../8131200/25/``), not as a ``startrow`` query
+     # parameter.  Sending that parameter is silently ignored and would make
+@@ -287,7 +290,12 @@
+     expected_count=last-first+1
+     if len(entries) != expected_count: raise FetchError("partial", "SuccessFactors listing range disagrees with posting links.")
+     if source not in {"https://careers.thalesdsi.com/search/?q=", ABACO_SOURCE, KOMATSU_SOURCE} and len(entries) != min(page_size, max(0, total-start)):
+-        raise FetchError("partial", "SuccessFactors listing page size disagrees with published total.")
++        error = FetchError("partial", "SuccessFactors listing page size disagrees with published total.")
++        if page_size == PAGE_SIZE and not adaptive:
++            error.case_evidence = page_example(company_id=company_id, board=source, offset=start,
++                                               first=first, last=last, total=total, distinct_ids=seen,
++                                               operation=SHARED_OPERATION)
++        raise error
+     if source == KOMATSU_SOURCE and len(entries) != min(KOMATSU_PAGE_SIZE, max(0, total-start)):
+         raise FetchError("partial", "Komatsu listing page size disagrees with published total.")
+     return total,entries,last
+@@ -446,7 +454,7 @@
+                     raise FetchError('partial', 'Modern SuccessFactors continuation offset is outside the reviewed protocol.')
+                 return _modern_continuation(client, continuation, url, total)
+             return _listing(client, url, offset, qualify_range=qualify_range and offset == 0,
+-                            strict=strict, page_size=page_size, adaptive=adaptive)
++                            strict=strict, page_size=page_size, adaptive=adaptive, company_id=company_id)
+         total,first,_next=page_at(0)
+         if adaptive:
+             page_size = len(first)
+@@ -540,10 +548,11 @@
+                 if (check_total, check_entries, check_next) != (saved_total, saved_entries, saved_next):
+                     raise FetchError("partial", "SuccessFactors inventory changed during scan.")
+         else:
+-            check_total,check,_check_next=_listing(client,url,0)
++            check_total,check,_check_next=_listing(client,url,0,company_id=company_id)
+             if check_total != total or check != first: raise FetchError("partial","SuccessFactors inventory changed during scan.")
+         return Inventory("complete",jobs,f"SuccessFactors: retrieved {len(jobs)} complete postings and rechecked the public inventory.",url,"SuccessFactors")
+     except FetchError as e:
+         return Inventory(e.status if not jobs else "partial", jobs, e.reason, url, "SuccessFactors",
+-                         outcome_failure=e.outcome_failure)
++                         outcome_failure=e.outcome_failure or (outcome_failure("pagination_regression", JOBS2WEB_SHORT_RANGE_CODE, evidence=e.case_evidence)
++                             if getattr(e, "case_evidence", None) else None), case_evidence=getattr(e, "case_evidence", None))
+     except (ValueError,TypeError,AttributeError): return Inventory("partial",jobs,"SuccessFactors public schema validation failed.",url,"SuccessFactors")
+diff --git a/src/job_search_helper/talentbrew.py b/src/job_search_helper/talentbrew.py
+--- a/src/job_search_helper/talentbrew.py
++++ b/src/job_search_helper/talentbrew.py
+@@ -1,11 +1,12 @@
+ """Verified public TalentBrew inventories with bounded reconciliation."""
+ import json
++import hashlib
+ import math
+ import re
+ import sys
+ import time
+-from urllib.parse import urlsplit
+-from .ats import Inventory, FetchError, HTTPResponse, _challenge, text
++from urllib.parse import urlsplit, parse_qsl
++from .ats import Inventory, FetchError, HTTPResponse, _challenge, text, outcome_failure, TALENTBREW_CONTINUATION_CODE
+ from .shared_boards import Scripts, schema_job
+ 
+ MAX_RECONCILIATIONS = 3
+@@ -67,7 +68,7 @@
+     return entries, n, size
+ 
+ 
+-def next_page(page, number):
++def next_page(page, number, *, on_selector_mismatch=None):
+     # The results markup can arrive before search.js has attached its delegated
+     # click handler. Its exported object is assigned only after those bindings.
+     try:
+@@ -75,7 +76,10 @@
+     except Exception as error:
+         raise FetchError('partial', f'TalentBrew pagination controller not ready for page {number} ({type(error).__name__}).') from None
+     button = page.locator('a.next')
+-    if button.count() != 1:
++    count = button.count()
++    if count != 1:
++        if on_selector_mismatch is not None:
++            on_selector_mismatch(count)
+         raise FetchError('partial', 'TalentBrew next page missing or ambiguous.')
+     try:
+         button.click(timeout=30000)
+@@ -85,6 +89,64 @@
+         page.wait_for_function('(n)=>document.querySelector("#search-results")?.getAttribute("data-current-page")===String(n)', arg=number, timeout=30000)
+     except Exception as error:
+         raise FetchError('partial', f'TalentBrew results did not advance to page {number} ({type(error).__name__}).') from None
++
++
++def _continuation_witness(page, board, number, entries, total, size, old_count):
++    """Read only the already-rendered first page and exact public continuation.
++
++    Do not click the alternate control. Reject a missing or ambiguous target,
++    another board/filter, or an unproven page number.
++    """
++    if (board != 'https://careers.arm.com/search-jobs' or page.url != board or number != 2
++            or type(old_count) is not int or old_count == 1
++            or not 0 <= old_count <= 100 or not 0 < size < total <= 10000
++            or len(entries) != size or len({e['id'] for e in entries}) != size):
++        return None
++    try:
++        repeated, observed_total, observed_size = page_entries(page, board, 1, total)
++        if repeated != entries or observed_total != total or observed_size != size:
++            return None
++        controls = page.locator('a.next,a[rel="next"],a[aria-label],button[aria-label]').evaluate_all(
++            """(els)=>els.filter(e=>e.getClientRects().length && !e.disabled &&
++                e.getAttribute('aria-disabled')!=='true').map(e=>({
++                rel:e.getAttribute('rel')||'', label:e.getAttribute('aria-label')||'',
++                next:e.classList.contains('next'), href:e.href||'',
++                page:e.getAttribute('data-page')||e.getAttribute('data-page-number')||''}))""")
++    except Exception:
++        return None
++    if not isinstance(controls,list) or len(controls)>100:
++        return None
++    candidates=[]
++    root=urlsplit(board)
++    for control in controls:
++        if not isinstance(control,dict):
++            return None
++        kind = ('rel-next' if control.get('rel','').casefold() == 'next' else
++                'aria-next' if control.get('label','').strip().casefold() in ('next','next page') else
++                'class-next' if control.get('next') is True else None)
++        if not kind:
++            continue
++        href=control.get('href','')
++        if not isinstance(href,str):return None
++        target=urlsplit(href or board)
++        if (target.scheme,target.netloc,target.path)!=(root.scheme,root.netloc,root.path):
++            continue
++        params=parse_qsl(target.query,keep_blank_values=True)
++        if (target.username or target.password or target.fragment not in ('','!')
++                or params not in ([],[('page','2')],[('p','2')])):
++            continue
++        data_page=control.get('page','')
++        if data_page not in ('','2'):
++            continue
++        explicit=data_page=='2' or params in ([('page','2')],[('p','2')])
++        if explicit:
++            candidates.append(kind)
++    if len(candidates)!=1:
++        return None
++    listing_hash=hashlib.sha256(json.dumps(entries,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
++    return dict(company_id='COMP-0724',board=board,advertised_total=total,page_size=size,
++                distinct_first_page=len(entries),old_selector_count=old_count,next_page=2,
++                control_kind=candidates[0],listing_sha256=listing_hash)
+ 
+ 
+ def _access(response):
+@@ -154,9 +216,10 @@
+         detail = context.new_page(); pages.append(detail)
+         saved = progress._read('talentbrew_detail_v1') if progress is not None else {}
+         listing_round = 0
++        continuation = None
+ 
+         def snapshot():
+-            nonlocal stage, number, ident, total, page, listing_round
++            nonlocal stage, number, ident, total, page, listing_round, continuation
+             if listing_round:
+                 page.close()
+                 page = context.new_page(); pages.append(page)
+@@ -173,7 +236,11 @@
+                 for number in range(1, max(1, math.ceil(total / size)) + 1):
+                     stage = 'listing pagination'
+                     if number > 1:
+-                        next_page(page, number)
++                        def capture(count):
++                            nonlocal continuation
++                            if cid == 'COMP-0724' and employer_key(company)=='arm':
++                                continuation = _continuation_witness(page,b.url,number,entries,total,size,count)
++                        next_page(page, number, on_selector_mismatch=capture)
+                         entries, _, _ = page_entries(page, b.root, number, total)
+                     for entry in entries:
+                         if entry['id'] in seen:
+@@ -250,6 +317,13 @@
+                 if len(jobs) and len(jobs) % 100 == 0:
+                     event('posting_progress', fetched=len(jobs), total=total)
+             if listing_error:
++                # At least one matching public detail must establish the
++                # employer scope. The witness proves a selector defect only,
++                # not complete inventory or a repaired wrapper.
++                if continuation and jobs and len(jobs)<=continuation['distinct_first_page']:
++                    proof=dict(continuation,employer_verified_count=len(jobs))
++                    return Inventory('partial',jobs,listing_error,b.url,'TalentBrew',
++                        outcome_failure=outcome_failure('pagination_regression',TALENTBREW_CONTINUATION_CODE,evidence=proof))
+                 raise FetchError('partial', listing_error)
+             stage, ident = 'full inventory reconciliation', ''
+             current, error = snapshot()
+diff --git a/src/job_search_helper/taleo.py b/src/job_search_helper/taleo.py
+--- a/src/job_search_helper/taleo.py
++++ b/src/job_search_helper/taleo.py
+@@ -8,11 +8,12 @@
+ 
+ from html.parser import HTMLParser
+ import json
++import hashlib
+ import re
+ import sys
+ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+ 
+-from .ats import FetchError, HTTPResponse, Inventory, _base, _challenge, _json, _safe_api_url, text
++from .ats import FetchError, HTTPResponse, Inventory, _base, _challenge, _json, _safe_api_url, text, outcome_failure, TALEO_SNAPSHOT_DETAIL_CODE
+ 
+ 
+ HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\.taleo\.net")
+@@ -325,6 +326,30 @@
+     return [str(item.get("contestNo") or item.get("jobNumber") or "") for item in entries if isinstance(item, dict)]
+ 
+ 
++def _encoded_detail_witness(item, detail, contest, error):
++    """Same current listing ID/title and exact paired public detail snapshot.
++
++    Evidence is only an extraction gap, not a repaired posting. Never treat
++    transport/access failures or malformed/missing source content as code work.
++    """
++    if (detail is None or error.status!='partial'
++            or error.reason!='Taleo detail page did not confirm the listing title.'):
++        return None
++    job_id=str(item.get('jobId') or '').strip()
++    linked=item.get('linkedColumn')
++    title=_column(item,linked if type(linked) is int else 0)
++    if not title or not job_id or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',contest):
++        return None
++    try:
++        description=_snapshot_description(detail,title,contest,job_id)
++    except FetchError:
++        return None
++    if not description:
++        return None
++    return hashlib.sha256(json.dumps([contest,job_id,title,description],ensure_ascii=False,
++                                     separators=(',',':')).encode()).hexdigest()
++
++
+ def fetch_taleo(board: str, root: str, company_id: str, company: str, transport) -> Inventory:
+     source = root + board
+     parsed = urlsplit(source)
+@@ -334,11 +359,20 @@
+     code = match[1]
+     try:
+         lang_hint = _query(parsed).get("lang", "en")
+-        portal, lang = _portal(_html(source, transport), code)
++        search_page=_html(source,transport)
++        portal, lang = _portal(search_page, code)
++        bell_scope=(company_id=='COMP-0631' and company.casefold()=='bell'
++                    and source=='https://textron.taleo.net/careersection/bell/jobsearch.ftl'
++                    and {v.casefold() for v in re.findall(r"urlCode\s*[:=]\s*['\"]?([A-Za-z0-9_.-]{1,128})",search_page.raw)}=={'bell'}
++                    and set(re.findall(r"portalNo\s*[:=]\s*['\"]?([0-9]{1,32})",search_page.raw))=={portal})
+         if lang_hint != "en":
+             lang = lang_hint
+         search_url = f"https://{parsed.hostname}{SEARCH_PATH}?" + urlencode({"lang": lang, "portal": portal})
+         jobs, seen, issues = [], set(), []
++        affected = {}
++        observed_listing = {}
++        ambiguous = set()
++        coherent_totals = set()
+         first_ids = None
+         total = None
+         snapshots = {}
+@@ -346,6 +380,7 @@
+         for page_no in range(1, MAX_PAGES + 1):
+             data = _json(search_url, transport, _search_payload(page_no))
+             entries, total, page_size = _entries(data, page_no)
++            coherent_totals.add(total)
+             if strict:
+                 if snapshots and (total, page_size) != (snapshots[1][1], snapshots[1][2]):
+                     raise FetchError("partial", "Taleo listing changed during pagination.")
+@@ -364,13 +399,28 @@
+                                       "reason": "Taleo listing lacks a valid public job number."}, ensure_ascii=True), file=sys.stderr)
+                     issues.append("One or more malformed/incomplete postings were skipped.")
+                     continue
++                if bell_scope:
++                    linked=item.get('linkedColumn')
++                    current_identity=(str(item.get('jobId') or ''),_column(item,linked if type(linked) is int else 0))
++                    previous=observed_listing.setdefault(contest,current_identity)
++                    if previous!=current_identity:
++                        ambiguous.add(contest)
+                 if contest in seen:
+                     issues.append("Duplicate posting IDs or repeated pagination detected.")
+                     continue
+                 detail_url = root + code + "/jobdetail.ftl?" + urlencode({"job": contest, "lang": lang})
++                detail=None
+                 try:
+-                    row = _posting(item, _html(detail_url, transport), code, lang, root, company_id, company)
++                    detail=_html(detail_url,transport)
++                    row = _posting(item, detail, code, lang, root, company_id, company)
+                 except FetchError as exc:
++                    if bell_scope:
++                        witness=_encoded_detail_witness(item,detail,contest,exc)
++                        if contest in affected and affected[contest]!=witness:
++                            ambiguous.add(contest)
++                        if witness:
++                            affected[contest]=witness
++
+                     print(json.dumps({"event": "posting_skipped", "provider": "Taleo", "page": page_no,
+                                       "item_on_page": index + 1, "posting_id": contest[:160],
+                                       "reason": exc.reason}, ensure_ascii=True), file=sys.stderr)
+@@ -399,7 +449,16 @@
+         reason = f"Taleo: retrieved {len(jobs)} full postings."
+         if issues:
+             reason = " ".join(dict.fromkeys(issues))
+-        return Inventory(status, jobs, reason, source, ats="Taleo")
++        failure=None
++        # Do not let a later successful posting for the same requisition count
++        # as affected. Require consistent current listing totals.
++        remaining={k:v for k,v in affected.items() if k not in seen and k not in ambiguous}
++        if status=='partial' and remaining and len(coherent_totals)==1 and 1<=len(remaining)<=total<=MAX_JOBS:
++            identity=hashlib.sha256(json.dumps(sorted(remaining.items()),separators=(',',':')).encode()).hexdigest()
++            failure=outcome_failure('full_description_regression',TALEO_SNAPSHOT_DETAIL_CODE,evidence={
++                'company_id':company_id,'board':source,'affected_count':len(remaining),
++                'advertised_total':total,'affected_identity_sha256':identity})
++        return Inventory(status, jobs, reason, source, ats="Taleo",outcome_failure=failure)
+     except FetchError as exc:
+         return Inventory(exc.status, [], exc.reason, source, ats="Taleo")
+     except (OSError, ValueError, TypeError, AttributeError):
+diff --git a/tests/test_current_attrax_listing_request.py b/tests/test_current_attrax_listing_request.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_attrax_listing_request.py
+@@ -0,0 +1,48 @@
++import pytest
++from job_search_helper.ats import HTTPResponse, fetch_inventory, ATTRAX_LISTING_GAP_CODE
++
++SOURCE = 'https://jobs.renesas.com/jobs'
++CID = 'COMP-0730'
++NAME = 'Renesas Electronics'
++HTML = '''<html><head><title>Jobs | Renesas</title>
++<link rel="canonical" href="https://jobs.renesas.com/jobs">
++<script src="/attrax/app.js"></script></head><body>
++<div>713 result(s)</div><div>713 result(s)</div>
++<a href="/job/engineer-jid-123">Engineer</a>
++<a href="/job/analyst-jid-124">Analyst</a>
++</body></html>'''
++
++class Page:
++    def __init__(self, html, status=200):
++        self.html, self.status = html, status
++        self.urls = []
++    def get(self, url):
++        self.urls.append(url)
++        return HTTPResponse(self.status, self.html.encode())
++
++@pytest.mark.parametrize('scenario', ['positive','no_count','conflicting_count','equal_count','wrong_canonical',
++                                      'wrong_employer','no_provider','duplicate_identity','foreign_link',
++                                      'wrong_company','access_denied','wrong_ats'])
++def test_exact_listing_proof(scenario):
++    html=HTML
++    replacements={
++      'no_count':('713 result(s)','Jobs'),
++      'conflicting_count':('<div>713 result(s)</div><div>713 result(s)</div>','<div>713 result(s)</div><div>714 result(s)</div>'),
++      'equal_count':('713 result(s)','2 result(s)'),
++      'wrong_canonical':('https://jobs.renesas.com/jobs','https://example.com/jobs'),
++      'wrong_employer':('Jobs | Renesas','Jobs | Another Employer'),
++      'no_provider':('attrax','other'),
++      'duplicate_identity':('analyst-jid-124','analyst-jid-123'),
++      'foreign_link':('href="/job/analyst','href="https://example.com/job/analyst')}
++    if scenario in replacements: html=html.replace(*replacements[scenario])
++    page=Page(html,403 if scenario=='access_denied' else 200)
++    result=fetch_inventory('Other' if scenario=='wrong_ats' else 'Official careers',SOURCE,
++                           'COMP-1234' if scenario=='wrong_company' else CID,NAME,discovery_transport=page)
++    assert page.urls[0]==SOURCE and len(page.urls)<=3
++    if scenario=='positive':
++        assert result.status=='partial'
++        assert result.outcome_failure['evidence_code']==ATTRAX_LISTING_GAP_CODE
++        assert result.outcome_failure['evidence']['advertised_total']==713
++        assert result.outcome_failure['evidence']['first_page_count']==2
++    else:
++        assert not result.outcome_failure or result.outcome_failure['evidence_code']!=ATTRAX_LISTING_GAP_CODE
+diff --git a/tests/test_current_browser_route_request.py b/tests/test_current_browser_route_request.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_browser_route_request.py
+@@ -0,0 +1,94 @@
++import pytest
++from unittest.mock import patch
++from job_search_helper.ats import HTTPResponse, fetch_inventory, BROWSER_PUBLIC_ROUTE_CODE, Inventory
++from job_search_helper.browser_scraper import (_verified_browser_posting,_public_browser_evidence,with_browser_fallback,
++    fetch_browser_inventory)
++SOURCE='https://example.com/careers'
++CID='COMP-0001'; NAME='Fixture Company'
++LINKS=[{'url':f'https://example.com/jobs/{i}','title':f'Engineer {i}'} for i in (1,2)]
++class Page:
++    def get(self,url):
++        return HTTPResponse(200,b'<html><body>Career opportunities</body></html>')
++
++def content(link,scenario):
++    result={'title':link['title'],'description':'A verified public role description. '*10}
++    result['publicPosting']={'title':result['title'],'identifier':link['url'].rsplit('/',1)[-1],
++        'url':link['url'],'visited':link['url'],'employer':NAME,'full':True}
++    if scenario=='wrong_employer':result['publicPosting']['employer']='Another employer'
++    if scenario=='wrong_url':result['publicPosting']['visited']='https://example.com/jobs/other'
++    if scenario=='no_id':result['publicPosting']['identifier']=''
++    if scenario=='duplicate_id':result['publicPosting']['identifier']='same'
++    return result
++
++@pytest.mark.parametrize('scenario',['positive','wrong_employer','wrong_url','no_id','duplicate_id','unsettled','direct_blocked','cached','redirect','hidden_only'])
++def test_generic_route_qualified_only_by_fresh_verified_rendered_postings(scenario):
++    from contextlib import ExitStack
++    from job_search_helper.browser_progress import BrowserProgress
++    progress=BrowserProgress()
++    with ExitStack() as stack:
++        browser_mock=stack.enter_context(patch('playwright.sync_api.sync_playwright'))
++        page=browser_mock.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
++        page.goto.return_value.status=200
++        page.url=SOURCE if scenario!='redirect' else SOURCE+'/filtered'
++        page.locator.return_value.evaluate_all.return_value=[] if scenario=='hidden_only' else [x['url'] for x in LINKS]
++        stack.enter_context(patch('job_search_helper.browser_scraper._scoped_browser_inventory',return_value=None))
++        stack.enter_context(patch('job_search_helper.browser_scraper._extract_links',return_value=LINKS))
++        stack.enter_context(patch('job_search_helper.browser_scraper._listing_pages',return_value=[]))
++        stack.enter_context(patch('job_search_helper.browser_scraper._page_text',return_value='Careers'))
++        def detail(browser,link,timeout):
++            if scenario=='unsettled' and link==LINKS[1]:
++                from job_search_helper.browser_scraper import DetailUnavailable
++                raise DetailUnavailable('unavailable')
++            return content(link,scenario)
++        stack.enter_context(patch('job_search_helper.browser_scraper._fetch_detail',side_effect=detail))
++        if scenario=='cached':
++            progress.discover(LINKS)
++        def direct(*args):
++            if scenario=='direct_blocked':return Inventory('blocked',reason='access denied',source_url=SOURCE)
++            return fetch_inventory(*args,discovery_transport=Page())
++        result=with_browser_fallback(direct)('Official careers',SOURCE,CID,NAME,
++                                             progress_factory=lambda _:progress)
++    assert result.status=='partial'
++    if scenario=='positive':
++        assert result.outcome_failure['evidence_code']==BROWSER_PUBLIC_ROUTE_CODE
++        assert result.outcome_failure['evidence']['verified_count']==2
++        assert result.outcome_failure['evidence']['source']==SOURCE
++    else:
++        assert result.outcome_failure is None
++
++def test_actual_rendered_jobposting_proof_from_intercepted_page():
++    import json
++    from playwright.sync_api import sync_playwright
++    from job_search_helper.browser_scraper import _fetch_detail, _visible_origin_posting_urls
++    link=LINKS[0]
++    markup='<script type="application/ld+json">'+json.dumps({
++        '@type':'JobPosting','title':link['title'],'description':'A verified role detail. '*12,
++        'identifier':{'value':'fixture-1'},'url':link['url'],
++        'hiringOrganization':{'name':NAME}})+'</script>'
++    with sync_playwright() as p:
++        browser=p.chromium.launch(headless=True)
++        context=browser.new_context()
++        context.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body=markup)
++                      if route.request.url==link['url'] else route.abort())
++        try:
++            listing=context.new_page()
++            context.unroute('**/*')
++            context.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',
++                body='<a href="/jobs/1">Visible</a><a href="/jobs/2" style="display:none">Hidden</a>')
++                if route.request.url==SOURCE else (route.fulfill(status=200,content_type='text/html',body=markup)
++                if route.request.url==link['url'] else route.abort()))
++            listing.goto(SOURCE)
++            assert _visible_origin_posting_urls(listing,SOURCE,SOURCE,LINKS)=={LINKS[0]['url']}
++            listing.close()
++            observed=_fetch_detail(context,link,3000)
++            assert _verified_browser_posting(observed,link,SOURCE,NAME)==(link['url'],'fixture-1')
++        finally:
++            context.close();browser.close()
++
++def test_invalid_transient_evidence_does_not_discard_inventory():
++    original=Inventory('partial',source_url=SOURCE,verified_discovery_gap=True)
++    browsed=Inventory('partial',[{'posting_id':'one'}],source_url=SOURCE,
++                      browser_public_evidence={'company_id':'invalid'})
++    with patch('job_search_helper.browser_scraper.fetch_browser_inventory',return_value=browsed):
++        result=with_browser_fallback(lambda *args:original)('Official careers',SOURCE,CID,NAME)
++    assert result.jobs==browsed.jobs and result.outcome_failure is None
+diff --git a/tests/test_current_intake_workday_restore.py b/tests/test_current_intake_workday_restore.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_intake_workday_restore.py
+@@ -0,0 +1,10 @@
++from unittest.mock import patch
++from job_search_helper.ats import Inventory,fetch_inventory
++
++def test_workday_normal_dispatch_returns_provider_inventory():
++    url='https://acme.wd501.myworkdayjobs.com/en-US/Careers'
++    expected=Inventory('complete',[{'posting_id':'one'}],source_url=url)
++    with patch('job_search_helper.workday.fetch_workday',return_value=expected) as native:
++        result=fetch_inventory('Workday',url,'C-1','Acme')
++    assert result is expected and result.ats=='Workday'
++    native.assert_called_once()
+diff --git a/tests/test_current_oracle_request.py b/tests/test_current_oracle_request.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_oracle_request.py
+@@ -0,0 +1,41 @@
++import json
++import pytest
++from job_search_helper.ats import HTTPResponse, fetch_inventory
++from job_search_helper.oracle import ORACLE_LISTING_DETAIL_CODE
++
++URL = "https://example.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/jobs"
++
++class Page:
++    def get(self, url):
++        return HTTPResponse(200, b'<link href="x?siteNumber=CX_42">')
++
++class API:
++    def __init__(self, scenario):
++        self.scenario, self.reads = scenario, 0
++
++    def get(self, url):
++        if "recruitingCEJobRequisitionDetails" in url:
++            item = {"Id": "2" if self.scenario == "wrong_id" else "1", "Title": "Engineer"}
++            return HTTPResponse(200, json.dumps({"items": [item]}).encode())
++        self.reads += 1
++        listing = {"Id": "1", "Title": "Engineer"}
++        if self.scenario != "absent":
++            listing["ExternalResponsibilitiesStr"] = "Changed" if self.scenario == "drift" and self.reads > 1 else "Build systems."
++        return HTTPResponse(200, json.dumps({"items": [{"TotalJobsCount": 1, "requisitionList": [listing]}]}).encode())
++
++@pytest.mark.parametrize("scenario", ["confirmed", "absent", "drift", "wrong_id"])
++def test_only_stable_matching_public_external_sections_qualify(scenario):
++    api = API(scenario)
++    result = fetch_inventory("Oracle", URL, "COMP-0001", "Fixture Employer", api, discovery_transport=Page())
++    assert result.status == "partial"
++    assert result.jobs == []
++    assert api.reads == 2
++    if scenario == "confirmed":
++        assert result.outcome_failure["evidence_code"] == ORACLE_LISTING_DETAIL_CODE
++        proof = result.outcome_failure["evidence"]
++        assert proof["board"] == URL and proof["company_id"] == "COMP-0001"
++        assert proof["affected_count"] == proof["advertised_total"] == 1
++        assert proof["stable_listing"] is True
++        assert "Build systems" not in json.dumps(proof)
++    else:
++        assert result.outcome_failure is None
+diff --git a/tests/test_current_talentbrew_request.py b/tests/test_current_talentbrew_request.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_talentbrew_request.py
+@@ -0,0 +1,54 @@
++import pytest
++from job_search_helper.shared_boards import Board
++from job_search_helper.ats import TALENTBREW_CONTINUATION_CODE
++from job_search_helper.talentbrew import scan
++from test_talentbrew import Context, Page, Locator
++
++ROOT = 'https://careers.arm.com'
++BOARD = Board('TalentBrew', ROOT, 'careers.arm.com', '/search-jobs')
++
++def entry(i):
++    return dict(id=str(i),url=f'{ROOT}/job/city/engineer/1/{i}',title=f'Engineer {i}')
++
++class ControlsLocator(Locator):
++    def count(self):
++        return 0 if self.selector == 'a.next' else 1
++    def evaluate_all(self, *args):
++        if self.selector.startswith('a.next,'):
++            result = dict(rel='next',label='Next',next=False,href=ROOT+'/search-jobs?page=2',page='2')
++            if self.page.context.scenario=='wrong_host':
++                result['href']='https://wrong.example/search-jobs?page=2'
++            if self.page.context.scenario=='conflicting_page':
++                result['page']='3'
++            if self.page.context.scenario=='missing_target':
++                result['href']=ROOT+'/search-jobs'
++                result['page']=''
++            return [result,result] if self.page.context.scenario=='ambiguous' else [result]
++        return super().evaluate_all(*args)
++    def locator(self, selector):
++        return ControlsLocator(self.page,selector)
++
++class ArmPage(Page):
++    def goto(self,url,**kwargs):
++        response=super().goto(url,**kwargs)
++        if not self.detail and self.context.scenario=='redirect': self.url=ROOT+'/other/search-jobs'
++        return response
++    def locator(self,selector):
++        return ControlsLocator(self,selector)
++
++class ArmContext(Context):
++    def new_page(self):
++        p=ArmPage(self,len(self.pages)==1);self.pages.append(p);return p
++
++@pytest.mark.parametrize('scenario',['positive','wrong_host','missing_target','ambiguous','redirect','conflicting_page'])
++def test_verified_public_continuation_is_request_not_complete(scenario):
++    c=ArmContext([[entry(1),entry(2),entry(3)]],scenario=scenario,employer='Arm')
++    r=scan(BOARD,c,'COMP-0724','Arm')
++    assert r.status=='partial' and len(r.jobs)==2
++    if scenario=='positive':
++        assert r.outcome_failure['evidence_code']==TALENTBREW_CONTINUATION_CODE
++        evidence=r.outcome_failure['evidence']
++        assert evidence['next_page']==2 and evidence['employer_verified_count']==2
++        assert evidence['advertised_total']==3 and evidence['distinct_first_page']==2
++    else:
++        assert r.outcome_failure is None
+diff --git a/tests/test_current_taleo_request.py b/tests/test_current_taleo_request.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_current_taleo_request.py
+@@ -0,0 +1,40 @@
++import json, pytest
++from urllib.parse import quote
++from html import escape
++from job_search_helper.ats import HTTPResponse, TALEO_SNAPSHOT_DETAIL_CODE
++from job_search_helper.taleo import fetch_taleo
++ROOT='https://textron.taleo.net/careersection/'
++TITLE='Fixture Engineer Role'
++
++def html(value):
++    return HTTPResponse(200,value.encode(),{'Content-Type':'text/html'})
++
++class API:
++    def __init__(self, scenario):self.scenario=scenario
++    def get(self,url):
++        if 'jobsearch' in url:
++            code = "var urlCode='bell';"
++            if self.scenario=='missing_code':code=''
++            if self.scenario=='conflicting_code':code+=" var urlCode='textron';"
++            return html("<script>var portalNo='123'; "+code+" var lang='en';</script>")
++        parts=['']*18
++        parts[2]='descRequisition';parts[5]='1544480' if self.scenario!='wrong_id' else 'wrong'
++        parts[12]=TITLE;parts[13]='345210'
++        parts[14]=parts[15]='!* !'.replace(' ','')+'Full source description'
++        parts[16]=parts[17]='!*!Qualifications' if self.scenario!='missing_qualification' else '!*!'
++        if self.scenario=='mismatch':parts[17]='!*!Different qualifications'
++        hist='!|!'.join(quote(x,safe='') for x in parts)
++        return html(f'<html><head><meta property="og:title" content="{quote(TITLE,safe="")}"></head><body>Public shell<input id="initialHistory" value="{escape(hist,quote=True)}"></body></html>')
++    def post(self,url,payload):
++        return HTTPResponse(200,json.dumps({'requisitionList':[{'jobId':'1544480','contestNo':'345210','column':[TITLE],'linkedColumn':0}],
++        'pagingData':{'totalCount':1,'pageSize':25,'currentPageNo':1}}).encode(),{'Content-Type':'application/json'})
++
++@pytest.mark.parametrize('scenario',['positive','wrong_id','missing_qualification','mismatch','missing_code','conflicting_code'])
++def test_verified_missing_detail_is_request_only_on_exact_public_snapshot(scenario):
++    r=fetch_taleo('bell/jobsearch.ftl',ROOT,'COMP-0631','BELL',API(scenario))
++    assert r.status=='partial' and not r.jobs
++    if scenario=='positive':
++        assert r.outcome_failure['evidence_code']==TALEO_SNAPSHOT_DETAIL_CODE
++        assert r.outcome_failure['evidence']['affected_count']==1
++    else:
++        assert r.outcome_failure is None
+diff --git a/tests/test_partial_wrapper_evidence.py b/tests/test_partial_wrapper_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_partial_wrapper_evidence.py
+@@ -0,0 +1,206 @@
++import copy
++import json
++import sqlite3
++
++import pytest
++
++from job_search_helper.ats import HTTPResponse, fetch_inventory
++from job_search_helper.browser_scraper import with_browser_fallback
++from job_search_helper.company_events import canonical_company_fact, source_revision
++from job_search_helper.company_repair_checkpoint import FIELD, capture_checkpoint, project_saved_partial
++from job_search_helper.company_sources import REPAIRS
++from job_search_helper.engine import inventory_payload
++from job_search_helper.inbox import InventoryInbox
++from job_search_helper.partial_wrapper_evidence import (
++    bind_checkpoint_evidence, bind_supplied_evidence, verified_defect,
++)
++
++
++class TwoCards:
++    """Synthetic public structural example, no network or employer content."""
++
++    def __init__(self, last=2):
++        self.last = last
++        self.requests = []
++
++    def get(self, url):
++        self.requests.append(url)
++        links = ''.join(f'<a class="jobTitle-link" href="/job/role/{i}/">Role</a>'
++                        for i in (1001, 1002))
++        return HTTPResponse(200, f'Results <b>1 – {self.last}</b> of <b>70</b>{links}'.encode())
++
++
++def saved_page(cid, last=2):
++    route = REPAIRS[cid]
++    requested = route["expected_url"] or route["expected_urls"][0]
++    row = {"Company ID": cid, "Company": route["company"], "Official Careers URL": requested,
++           "ATS / Source": route["ats"], "Company Status": "Active"}
++    client = TwoCards(last)
++    fetch = with_browser_fallback(lambda *args: fetch_inventory(*args, transport=client,
++                                                                 discovery_transport=client))
++    result = fetch(route["ats"], requested, cid, row["Company"])
++    assert result.status == "partial"
++    if result.case_evidence:
++        assert result.outcome_failure["evidence_code"] == "jobs2web_short_complete_listing_range"
++    else:
++        assert result.outcome_failure is None
++    assert client.requests == [route["url"]]
++    payload = inventory_payload(result, row)
++    assert "case_evidence" not in payload
++    item = {**payload, "stage": "partial", "company": row["Company"], "durable_inventory": True,
++            "outcome_source_revision": source_revision(row), "outcome_source_fact": canonical_company_fact(row)}
++    if result.case_evidence is not None:
++        item["case_evidence"] = result.case_evidence
++        item["outcome_failure"] = result.outcome_failure
++    cycle = {"id": "CYC-000000000123", "companies": {cid: item},
++             "runtime_binding": {"source_manifest_sha256": "a" * 64}}
++    item[FIELD] = capture_checkpoint(cycle, cid, item, payload)
++    return cycle, item, payload
++
++
++def test_fixed_page_branch_examples_bind_and_compare():
++    keys = {}
++    examples = {}
++    for cid in ("COMP-0240", "COMP-0120", "COMP-0146"):
++        cycle, item, _ = saved_page(cid)
++        evidence = bind_checkpoint_evidence(cycle, cid, item)
++        assert evidence is not None
++        source = item["outcome_source_revision"]
++        _, _, ref = project_saved_partial(cycle, cid, item)
++        keys[cid] = verified_defect(evidence, company_id=cid, source_revision=source, checkpoint_ref=ref)
++        examples[cid] = evidence["evidence_id"]
++        assert keys[cid] and not verified_defect(evidence, company_id=cid, source_revision="0"*64,
++                                                 checkpoint_ref=ref)
++        assert not verified_defect(evidence, company_id=cid, source_revision=source, checkpoint_ref="old")
++        item["case_evidence"]["total"] += 1
++        assert bind_checkpoint_evidence(cycle, cid, item) is None
++    assert keys["COMP-0120"] == keys["COMP-0146"] != keys["COMP-0240"]
++    assert len(set(examples.values())) == 3
++
++
++def test_incomplete_card_coverage_and_wrong_employer_stay_unconfirmed():
++    cid = "COMP-0120"
++    cycle, item, _ = saved_page(cid, last=3)
++    assert "case_evidence" not in item
++    assert not bind_checkpoint_evidence(cycle, cid, item)
++    _, other, _ = saved_page("COMP-0146")
++    assert not bind_supplied_evidence(cycle, cid, item, other["case_evidence"])
++    mislabeled = dict(other["case_evidence"], company_id=cid)
++    assert not bind_supplied_evidence(cycle, cid, item, mislabeled)
++
++
++def test_existing_inbox_migrates_without_changing_inventory_or_overwriting_evidence(tmp_path):
++    path = tmp_path / "inbox.sqlite3"
++    cid = "COMP-0240"
++    cycle, item, payload = saved_page(cid)
++    with sqlite3.connect(path) as old:
++        old.execute("CREATE TABLE inventories(cycle TEXT, company TEXT, payload TEXT, blocked INTEGER DEFAULT 0,"
++                    " outcome_failure TEXT, PRIMARY KEY(cycle, company))")
++        old.execute("INSERT INTO inventories VALUES ('old', ?, '{}', 0, NULL)", (cid,))
++    inbox = InventoryInbox(path, "fixture")
++    try:
++        assert inbox.get_case_evidence("old", cid) is None
++        sample = item["case_evidence"]
++        assert inbox.save(cycle["id"], cid, payload, case_evidence=sample) == sample
++        assert inbox.save(cycle["id"], cid, payload) == sample
++        invalid = copy.deepcopy(sample)
++        invalid["card_aliases"].clear()
++        with pytest.raises(ValueError, match="evidence"):
++            inbox.save("another", cid, payload, case_evidence=invalid)
++    finally:
++        inbox.close()
++    reopened = InventoryInbox(path, "fixture")
++    try:
++        assert reopened.get_case_evidence(cycle["id"], cid) == sample
++        encoded, original_failure = reopened.connection.execute(
++            "SELECT payload,outcome_failure FROM inventories WHERE cycle=? AND company=?", (cycle["id"], cid)
++        ).fetchone()
++        assert encoded == json.dumps(payload, ensure_ascii=False)
++        assert original_failure is None
++    finally:
++        reopened.close()
++
++
++def test_new_producer_failure_is_exact_and_deduplicated():
++    from job_search_helper.wrapper_handoff import capture_wrapper_observation, _matched_observation
++    from job_search_helper.ordinary_wrapper_queue import install, record, present
++    from job_search_helper.ats import validate_outcome_failure
++    for cid in ("COMP-0240", "COMP-0120", "COMP-0146"):
++        cycle, item, inventory = saved_page(cid)
++        route = REPAIRS[cid]
++        company = {"Company ID": cid, "Company": route["company"],
++                   "Official Careers URL": route["expected_url"] or route["expected_urls"][0],
++                   "ATS / Source": route["ats"], "Company Status": "Active"}
++        request = capture_wrapper_observation(cycle, company, item, inventory)
++        assert request and request["company_id"] == cid
++        assert request["evidence_code"] == "jobs2web_short_complete_listing_range"
++        assert _matched_observation(cycle, company, item, inventory) == request
++        with sqlite3.connect(":memory:") as db:
++            install(db)
++            stamp = item["wrapper_observation_sha256"]
++            record(db, request, stamp)
++            record(db, request, stamp)
++            assert present(db, request, stamp)
++            assert db.execute("SELECT COUNT(*) FROM ordinary_wrapper_requests").fetchone()[0] == 1
++        bad = copy.deepcopy(item["outcome_failure"])
++        bad["evidence"]["card_aliases"].clear()
++        assert validate_outcome_failure(bad) is None
++        assert capture_wrapper_observation(cycle, dict(company, **{"Claimed By": "other"}), item, inventory) is None
++
++
++@pytest.mark.parametrize("hold", [None, "manual", "claimed", "expiry", "stale"])
++def test_producer_request_reaches_normal_current_reader(tmp_path, monkeypatch, hold):
++    from contextlib import closing
++    from job_search_helper import cli
++    from job_search_helper.engine import State
++    from job_search_helper.sqlite_repository import SQLiteRepository
++    from job_search_helper.wrapper_handoff import capture_wrapper_observation, wrapper_marker
++    from sheet_wrapper_rows import read_engineering_requests
++    from between_scrape_repairs import engineering_requests
++    from pathlib import Path
++    assert cli.PROJECT_ROOT == Path(__file__).resolve().parents[1]
++    assert not (cli.PROJECT_ROOT / ".env").exists()
++    cid = "COMP-0240"
++    cycle, item, inventory = saved_page(cid)
++    route = REPAIRS[cid]
++    company = {"Company ID": cid, "Company": route["company"],
++               "Official Careers URL": route["expected_url"] or route["expected_urls"][0],
++               "ATS / Source": route["ats"], "Company Status": "Active"}
++    cycle.update(status="Complete with exceptions", all=True, start_request_id="start-fixture",
++                 completed_at="2026-12-01T10:00:00Z")
++    item["locally_processed"] = True
++    request = capture_wrapper_observation(cycle, company, item, inventory)
++    assert request
++    company.update({"Active Cycle ID": cycle["id"], "Next Action": wrapper_marker(cycle["id"])})
++    if hold == "manual":
++        company.update({"Scan State": " blocked / MANUAL REVIEW ", "Automatic Retry?": "Yes"})
++    elif hold == "claimed":
++        company["Claimed By"] = "other"
++    elif hold == "expiry":
++        company["Claim Expires At"] = "2026-12-01T11:00:00Z"
++    elif hold == "stale":
++        company["Active Cycle ID"] = "CYC-000000000099"
++    state_file, jobs_file = tmp_path / "state.db", tmp_path / "jobs.sqlite3"
++    monkeypatch.setenv("STATE_DB_FILE", str(state_file))
++    monkeypatch.setenv("JOB_DB_FILE", str(jobs_file))
++    monkeypatch.setenv("JOB_STORAGE_BACKEND", "sqlite")
++    monkeypatch.setenv("SPREADSHEET_ID", "disposable")
++    with closing(State(state_file)) as state:
++        state.save_cycle(cycle, wrapper_request=request)
++    with closing(SQLiteRepository(jobs_file, "disposable", initialize=True)) as repo:
++        repo.import_rows("Companies", [(2, company)])
++        repo.set_meta("ready", "yes")
++    listed = engineering_requests(state_file)
++    rows = read_engineering_requests(listed)
++    if hold:
++        assert listed == () and rows == []
++    else:
++        assert listed == (request,)
++        assert len(rows) == 1
++        assert all(rows[0][k] == v for k,v in request.items())
++        assert rows[0]["observed_failure"] == item["outcome_failure"]
++        from sheet_wrapper_pickup import integration
++        assignment = integration(rows[0])
++        assert assignment["source_targets"] == ["src/job_search_helper/komatsu.py"]
++        assert "tests/test_komatsu.py" in assignment["tests"]
++        assert read_engineering_requests(listed, already_handled=lambda row: True) == []
+diff --git a/tests/test_partial_wrapper_intake.py b/tests/test_partial_wrapper_intake.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_partial_wrapper_intake.py
+@@ -0,0 +1,144 @@
++"""Saved-cycle repair intake, with no network, worker, or operational store."""
++import json
++import sqlite3
++
++from job_search_helper import ordinary_wrapper_queue as native_queue
++from job_search_helper.company_events import canonical_company_fact, source_revision
++from job_search_helper.company_repair_checkpoint import capture_checkpoint
++from job_search_helper.partial_wrapper_evidence import SHARED_OPERATION, page_example
++from job_search_helper.company_sources import REPAIRS
++from job_search_helper.partial_wrapper_intake import install, read_cases, record_cycle, supply_evidence
++from job_search_helper.wrapper_handoff import capture_wrapper_observation
++from job_search_helper.ats import outcome_failure
++
++
++def database():
++    db = sqlite3.connect(':memory:')
++    db.execute('CREATE TABLE cycles(id TEXT PRIMARY KEY,data TEXT NOT NULL)')
++    native_queue.install(db)
++    install(db)
++    return db
++
++
++def employer(cid):
++    if cid in REPAIRS:
++        return {'Company ID': cid, 'Company': REPAIRS[cid]['company'], 'Company Status': 'Active',
++                'ATS / Source': 'SuccessFactors', 'Official Careers URL': REPAIRS[cid]['expected_url']}
++    return {'Company ID': cid, 'Company': 'Fixture ' + cid, 'Company Status': 'Active',
++            'ATS / Source': 'SuccessFactors', 'Official Careers URL': f'https://{cid.lower()}.example/jobs/'}
++
++
++def checkpoint(number, rows, *, examples=(), scoped=False, native=(), reason='Listing membership disagreed with its published range.'):
++    id_ = f'CYC-{number:012X}'
++    cycle = {'id': id_, 'completed_at': f'2026-12-01T10:{number:02}:00Z', 'companies': {},
++             'all': not scoped, 'status': 'Complete with exceptions',
++             'start_request_id': ('ordinary-scoped:' if scoped else 'start-') + str(number),
++             'runtime_binding': {'release_id': f'REL-{number:024x}', 'source_manifest_sha256': f'{number:064x}'}}
++    for row in rows:
++        cid = row['Company ID']
++        source = row['Official Careers URL']
++        item = {'company': row['Company'], 'outcome_source_revision': source_revision(row),
++                'outcome_source_fact': canonical_company_fact(row), 'ats': 'SuccessFactors', 'reason': reason,
++                'stage': 'partial', 'inventory_status': 'partial', 'durable_inventory': True, 'locally_processed': True,
++                'fetched_at': cycle['completed_at'], 'source_url': source, 'requested_url': source,
++                'browser_pending_urls': [], 'browser_discovery_incomplete': False}
++        cycle['companies'][cid] = item
++        if cid in REPAIRS:
++            item['source_url'] = REPAIRS[cid]['url']
++        if cid in examples:
++            item['case_evidence'] = page_example(company_id=cid, board=item['source_url'], operation=SHARED_OPERATION, offset=0, first=1,
++                                                 last=2, total=51, distinct_ids=['1234', '5678'])
++        if cid in native:
++            item['outcome_failure'] = outcome_failure('adapter_regression', 'unhandled_public_job_links')
++            capture_wrapper_observation(cycle, row, item, item)
++        item['company_repair_checkpoint'] = capture_checkpoint(cycle, cid, item, dict(item, jobs=[]))
++    return cycle
++
++
++def save(db, cycle, *, rows=None):
++    with db:
++        db.execute('INSERT OR REPLACE INTO cycles VALUES (?,?)', (cycle['id'], json.dumps(cycle)))
++        return record_cycle(db, cycle, current_companies=rows)
++
++
++def test_later_native_proof_promotes_same_case_and_shared_reader_preserves_separate_examples():
++    db = database()
++    first, second, similar = map(employer, ['COMP-0120', 'COMP-0146', 'COMP-0003'])
++    rows = {row['Company ID']: row for row in (first, second, similar)}
++    original = checkpoint(1, [first, second, similar], examples=['COMP-0146'])
++    assert save(db, original, rows=rows) == 3
++    original_cases = {c['company_id']: c for c in read_cases(db)}
++    case = original_cases['COMP-0120']
++    assert case['status'] == original_cases['COMP-0003']['status'] == 'investigation'
++    request_id = original_cases['COMP-0146']['request_id']
++    assert request_id.startswith('PWR-')
++    newer = checkpoint(2, [first], examples=['COMP-0120'], scoped=True)
++    # A separately supplied, native saved observation has not been imported
++    # into the case ledger. The original case has no proof when supplied.
++    db.execute('INSERT INTO cycles VALUES (?,?)', (newer['id'], json.dumps(newer)))
++    with db:
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=second, evidence_cycle_id=newer['id']) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=dict(first, **{'Claimed By': 'fixture'}),
++                               evidence_cycle_id=newer['id']) is None
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first, evidence_cycle_id=newer['id']) == request_id
++        assert supply_evidence(db, case['case_id'], original['id'], current_company=first, evidence_cycle_id=newer['id']) == request_id
++    assert save(db, newer, rows=rows) == 1
++    shared = read_cases(db, request_id=request_id)
++    assert len(shared) == 2
++    assert db.execute('SELECT COUNT(*) FROM partial_wrapper_requests').fetchone()[0] == 1
++    by_company = {c['company_id']: c for c in shared}
++    assert by_company['COMP-0120']['case_id'] == case['case_id']
++    occurrences = by_company['COMP-0120']['occurrences']
++    assert [o['cycle_id'] for o in occurrences] == [original['id'], newer['id']]
++    assert occurrences[0]['evidence_id']
++    assert occurrences[0]['evidence_origin'] == {
++        'cycle_id': newer['id'], 'evidence_id': occurrences[1]['evidence_id'],
++        'checkpoint_ref': occurrences[1]['checkpoint_ref']}
++    assert occurrences[0]['evidence_id'] != occurrences[1]['evidence_id']
++    assert occurrences[1]['evidence_id'] != by_company['COMP-0146']['occurrences'][0]['evidence_id']
++    assert read_cases(db, company_id='COMP-0003')[0]['request_id'] is None
++    assert save(db, original, rows=rows) == save(db, newer, rows=rows) == 0
++
++
++def test_hold_and_legacy_request_cannot_be_reopened_or_replaced():
++    db = database()
++    blocked, native, missing = map(employer, ['COMP-0120', 'COMP-0146', 'COMP-0003'])
++    cycle = checkpoint(1, [blocked, native, missing], examples=['COMP-0120'], native=['COMP-0146'])
++    item = cycle['companies']['COMP-0146']
++    request = capture_wrapper_observation(cycle, native, item, item)
++    native_queue.record(db, request, item['wrapper_observation_sha256'])
++    del cycle['companies']['COMP-0003']['outcome_source_fact']
++    held = dict(blocked, **{'Automatic Retry?': 'Yes', 'Scan State': 'Blocked / Manual Review'})
++    assert save(db, cycle, rows={r['Company ID']: r for r in (held, native, missing)}) == 3
++    cases = {c['company_id']: c for c in read_cases(db)}
++    assert cases['COMP-0120']['reason_code'] == 'manual_hold'
++    assert supply_evidence(db, cases['COMP-0120']['case_id'], cycle['id'], current_company=blocked) is None
++    assert cases['COMP-0003']['reason_code'] == 'missing_source'
++    assert cases['COMP-0146']['request'] == request
++    assert native_queue.present(db, request, item['wrapper_observation_sha256'])
++    later = dict(native, **{'Active Cycle ID': 'CYC-000000000077'})
++    protected = read_cases(db, company_id='COMP-0146', current_companies={'COMP-0146': later})[0]
++    assert protected['reason_code'] == 'later_cycle'
++    assert protected['request'] == request
++    assert protected['request_id'] == cases['COMP-0146']['request_id']
++
++
++def test_different_failure_gets_its_own_case_and_foreign_or_modified_checkpoint_cannot_promote():
++    db = database()
++    row = employer('COMP-0120')
++    original = checkpoint(1, [row], reason='Direct fetch returned partial: Listing stopped after 120 entries.')
++    repeated = checkpoint(3, [row], reason='Direct fetch returned partial: Listing stopped after 92 entries.')
++    example = checkpoint(2, [row], examples=['COMP-0120'], reason='A distinct inventory issue.')
++    save(db, original)
++    save(db, example)
++    save(db, repeated)
++    first = read_cases(db, cycle_id=original['id'])[0]
++    assert len(first['occurrences']) == 2
++    second = read_cases(db, cycle_id=example['id'])[0]
++    assert first['case_id'] != second['case_id']
++    assert supply_evidence(db, first['case_id'], example['id'], current_company=row) is None
++    example['companies']['COMP-0120']['case_evidence']['last'] = 3
++    db.execute('UPDATE cycles SET data=? WHERE id=?', (json.dumps(example), example['id']))
++    assert supply_evidence(db, second['case_id'], example['id'], current_company=row) is None
++    assert db.execute('SELECT count(*) FROM partial_wrapper_requests').fetchone()[0] == 0

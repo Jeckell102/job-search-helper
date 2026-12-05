@@ -1,0 +1,157 @@
+{
+  "schema": "project-owned-source-delta-v1",
+  "project_id": "current-wrapper-request-flow-c4cbdc6a-1093-407a-b157-880d7117cd81",
+  "verified_scraper_release": "REL-38d056bd51eceb1906937ffd",
+  "scraper_and_host": {
+    "dev/wrapper-coder/tools/coordinator.py": {
+      "before_sha256": "b947eea1838874b1737e10f9c1e1e2b6e8a35c5602d890fe2ad787d24dd4ac7f",
+      "after_sha256": "1bd3e82489f78f9025974e17e26605bfd777331162142932e4969ccd5611ef76"
+    },
+    "dev/wrapper-coder/tools/coordinator_store.py": {
+      "before_sha256": "a7317881eeb959f0ce8f47d8549b589223b4a49cac60119d9ade8b6ab80e7238",
+      "after_sha256": "0459603b17944f2d576c28345701c00cb79ea68bf4af6a9c58014d9d8909859e"
+    },
+    "dev/wrapper-coder/tools/host_server.py": {
+      "before_sha256": "086d9217e8e8902c92245aa8db9d7aea4b0461e3f8b846038b043dc44b0b0963",
+      "after_sha256": "1190f1c0bdaf3bb0817d06b2b5dab8cf3843dbe175b55b16d86b34903cfd1864"
+    },
+    "dev/wrapper-coder/tools/renesas_reviewed_correction.py": {
+      "before_sha256": null,
+      "after_sha256": "c15af744263d34cd7c8e772948846e4efdedf210f8e091ae1de2c05b91b8ea47"
+    },
+    "dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/rejected-wrapper.py": {
+      "before_sha256": null,
+      "after_sha256": "b99449ff732b69660960693b8f02532d839a49ad46f834a17419f347bf03a349"
+    },
+    "dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/test_renesas_wrapper.py": {
+      "before_sha256": null,
+      "after_sha256": "f559b2601c3d2cceb947c24d38dcd9c1ec55cc073ede7eb668a6216d1beccc31"
+    },
+    "dev/wrapper-coder/tools/reviewed-ordinary-cases/renesas/wrapper.py": {
+      "before_sha256": null,
+      "after_sha256": "cd9feb3ea0598e2e5c32db38cfadc7ad370cf1077bf1dc3f24b38d439806ef1e"
+    },
+    "dev/wrapper-coder/tools/sheet_wrapper_candidate.py": {
+      "before_sha256": "169a04474cee4676a912c57b82c7602d0a92777ab1561093e94818ea30df5af8",
+      "after_sha256": "642498c4dddbaab0f0f803377d95bbf3f4bbc340d1685cc596e84e415d689f67"
+    },
+    "dev/wrapper-coder/tools/sheet_wrapper_pickup.py": {
+      "before_sha256": "785d9d930d9592287afed14ac46c895d250f68718b65776e8a757a5515257e10",
+      "after_sha256": "c50c246f62cc3b5a0ce89de1eba0c524adbc77b97482c5a34f867da360634ad5"
+    },
+    "dev/wrapper-coder/tools/sheet_wrapper_rows.py": {
+      "before_sha256": "5644fb45417d325e7875e7d34b0ec958fe6b77087b1a8ec6826380a8492d58f6",
+      "after_sha256": "e7861538924a31d6864e3bfffb0f3f89ee021cea381a82390f98f26e427d0fb6"
+    },
+    "src/job_search_helper/ats.py": {
+      "before_sha256": "d04c1426c1f99ad655516f0915095a31d0b008ba722c191a9836904320b05963",
+      "after_sha256": "649e39244a55abfa099aef66313dd2df73319132965a3186a9d8a50f49b47c33"
+    },
+    "src/job_search_helper/browser_scraper.py": {
+      "before_sha256": "fdc2f5654da1732a1cf8f20efeb2ac863f0ad9315a4e38a38c2ba8decd0a6c03",
+      "after_sha256": "4552af40934eb4c7915055cac155be0e01d43bb3695a44609c37aa6b3ae5ff2f"
+    },
+    "src/job_search_helper/company_comp_0730.py": {
+      "before_sha256": null,
+      "after_sha256": "cd9feb3ea0598e2e5c32db38cfadc7ad370cf1077bf1dc3f24b38d439806ef1e"
+    },
+    "src/job_search_helper/company_repair_checkpoint.py": {
+      "before_sha256": "04c81358fe845396c4fa3d562be1e85ed47f83af53ecf5336ba8cc65371f0487",
+      "after_sha256": "2f0ff59dac4a1e088908bc0e2abf3c0d9efd046ae38e755b5d3a4973f4b9e4a2"
+    },
+    "src/job_search_helper/discovery.py": {
+      "before_sha256": "7e1ef70fde46c7fc272940fa1a26b31b715ab2e7734020fc6357a753793cf20e",
+      "after_sha256": "6f825c86f2481805453fd1a1768aa15d11f36069c91c96a7bfbb08161f6c7a08"
+    },
+    "src/job_search_helper/engine.py": {
+      "before_sha256": "71ae5f122c1b9a0b55cc8beb25647040670b6044b8a04f36069bd8f064e58977",
+      "after_sha256": "82c572dbe3d2162b95d7e4804157a65fb2114e15a863b8c4d4c6b39f8c400c21"
+    },
+    "src/job_search_helper/inbox.py": {
+      "before_sha256": "771c07528477bcc52f45940e3393841f6ec1fdf9dffe6140b6ec37a62518c726",
+      "after_sha256": "843c4c47706700a4f6124070a6030a8f056642645bd80c1d91216b3097dc65b9"
+    },
+    "src/job_search_helper/komatsu.py": {
+      "before_sha256": "a445eb4baec44ddfc4cbe43ccab4b10a2ffa5c76d9bf9cbf9ee0b759d2b9bff6",
+      "after_sha256": "aba42894086c05323d061a071d6d26e69f758b8af182c06b6eda44be40b029e7"
+    },
+    "src/job_search_helper/local_pipeline.py": {
+      "before_sha256": "f8356f5fa2dce10eadd5e82ba1ff6138aff07582c9844ba750fad299fc7778b0",
+      "after_sha256": "654dc708d20e059c75ab6e49dc009e29e9ed5fb4f6e9ed604a5b087ea2e67f96"
+    },
+    "src/job_search_helper/oracle.py": {
+      "before_sha256": "ab897c472443fd140ab18461b1dbab78e6105db917eacc97f3c79ebc931cf4a1",
+      "after_sha256": "5091b511877b2ffff20f415465e585904c20cdd44adb9e8c81b0205596952f0e"
+    },
+    "src/job_search_helper/ordinary_wrapper_queue.py": {
+      "before_sha256": "740d32a29d48263b48de57ae9bfea62e25380b4df44c7651435483e9f0139401",
+      "after_sha256": "3ccf7da1a75f5e924d6faf7b693b3342d87e985cbc85d6fa29eaf84291524763"
+    },
+    "src/job_search_helper/partial_wrapper_evidence.py": {
+      "before_sha256": null,
+      "after_sha256": "bb900f8d8dc8bb64196346c6767445f805e3ac40197e4777d529306a992527b6"
+    },
+    "src/job_search_helper/partial_wrapper_intake.py": {
+      "before_sha256": null,
+      "after_sha256": "ee075492d19b2693144a4cb361ad83cfe73ca5230238b1f7df8a07ab6f19ac8c"
+    },
+    "src/job_search_helper/successfactors.py": {
+      "before_sha256": "f466eb957ab355d3d38d6e1eb70e381d2020a71eee9e32c88ba89294b6d6b23a",
+      "after_sha256": "13018a0594a90082af16fac221f71c8d97705c542b936cfebae2d35cbb03a753"
+    },
+    "src/job_search_helper/talentbrew.py": {
+      "before_sha256": "d4718bb292c3034eb91b52eaebf0fc56c5bdb9db655aed246b8ea8874c465e4c",
+      "after_sha256": "357fafbc178904c6413acf1489be823351d1dac775e30b3c9f7cd11e62e2c3bc"
+    },
+    "src/job_search_helper/taleo.py": {
+      "before_sha256": "73ecc8dcafe43c8f6add8bed6d8edf90e98714c85d3e8a80309776cca52075aa",
+      "after_sha256": "260f19bfd07621f7a0072050b5d3e02087179532f7be825aeebf7514107ea189"
+    },
+    "tests/test_current_attrax_listing_request.py": {
+      "before_sha256": null,
+      "after_sha256": "8644b2e53baba7f629c6a9969c6dccf73dc83c17c9930cfb9ea4e9c3dc211911"
+    },
+    "tests/test_current_browser_route_request.py": {
+      "before_sha256": null,
+      "after_sha256": "673a7084fb22d68acd8a425484558fd466605400ca1f7a7e24b34b891ebf736a"
+    },
+    "tests/test_current_intake_workday_restore.py": {
+      "before_sha256": null,
+      "after_sha256": "17dd5107409c45ff6b71f3ff06d8b1e0ebeecfa5fd2cd912774556fda6b68576"
+    },
+    "tests/test_current_oracle_request.py": {
+      "before_sha256": null,
+      "after_sha256": "ad03b12c6cae32524aeb980a206120677f49c8c4b91ad4a457581d16f55ac716"
+    },
+    "tests/test_current_talentbrew_request.py": {
+      "before_sha256": null,
+      "after_sha256": "fc12df1f203bd0a79c5e307f27bb780db5c92e67a27aec887c002fc87f83cb07"
+    },
+    "tests/test_current_taleo_request.py": {
+      "before_sha256": null,
+      "after_sha256": "d663b287c8313641c27cfd155c00deeb34c1a0524d00ce6c9c76770f4d5f0029"
+    },
+    "tests/test_partial_wrapper_evidence.py": {
+      "before_sha256": null,
+      "after_sha256": "f5fd053478f5dc910972f1ffb5c997467a022e1d09890e67ef59ca42f1db8913"
+    },
+    "tests/test_partial_wrapper_intake.py": {
+      "before_sha256": null,
+      "after_sha256": "8dc06b5fedef1938147f4133272d058a36bcb2d37df9682d3b51b9912ad046b4"
+    }
+  },
+  "jetson": {
+    "inference_control_store.py": {
+      "before_sha256": "e8dccc2c5b7532b959592cb8ba08fcb8cfe1275bdf432ff15895b30450998a80",
+      "after_sha256": "66a4cc5ae6ec99bd4f9bc3dbbf05cf2baebaeab75493937dbe24f0fc3b0b01a0"
+    },
+    "server.py": {
+      "before_sha256": "054c714a52ad3c83fdcc2087151d3557cef8ac408718071221e24f0e313b6469",
+      "after_sha256": "46d383e63b4351fe82ba32526bbe63281cce82a1c271712a196c757f42fcf592"
+    },
+    "wrapper_inference.py": {
+      "before_sha256": "d338a50d2dee7c00b4d8a677da9ad02c3897c30008dc246382e6be336fe8a218",
+      "after_sha256": "fc1eb4845ed4e0540b0d6be24cd60ecb1111c1e1410dbfe4ebd7265049e190a4"
+    }
+  }
+}

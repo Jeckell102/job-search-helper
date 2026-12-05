@@ -1,0 +1,51 @@
+{
+  "checked_at_utc": "2026-12-05T20:01:49.810357+00:00",
+  "active_companies": 851,
+  "current_partial_outcomes": 276,
+  "current_dispositions": {
+    "investigation": 163,
+    "hold": 98,
+    "request": 15
+  },
+  "retained_cases": 277,
+  "unique_occurrences": 282,
+  "duplicate_occurrences": 0,
+  "new_native_request": {
+    "category": "adapter_regression",
+    "company_id": "COMP-0730",
+    "cycle_id": "CYC-E9311C6A8191",
+    "evidence_code": "attrax_verified_public_listing_gap",
+    "failure_fingerprint": "dfc2a95a63de18710412fb6730f8fe22ff74560894ba1726f0cc48ca5808bfa5",
+    "source_revision": "b2dfc3b4a89d154248269c43f77d541325ae068d7555c46647a7ace176b91d86"
+  },
+  "producer_observation_sha256": "4bbde9aff00ab5084f1e38a8d95a97fb60dc5b835397a4b258e25d834fef6cc3",
+  "independent_native_task": "WRAP-0c7239db5c",
+  "native_admission": "REGISTERED",
+  "terminal": {
+    "state": "COMPLETED",
+    "result": "PASS",
+    "status": "complete",
+    "count": 713,
+    "task_id": "WRAP-0c7239db5c",
+    "release_id": "REL-38d056bd51eceb1906937ffd",
+    "scraper_pid": 3587960,
+    "wrapper_invocations": [
+      {
+        "function": "fetch_renesas",
+        "path": "src/job_search_helper/company_comp_0730.py",
+        "sha256": "cd9feb3ea0598e2e5c32db38cfadc7ad370cf1077bf1dc3f24b38d439806ef1e"
+      }
+    ],
+    "source_revision": "b2dfc3b4a89d154248269c43f77d541325ae068d7555c46647a7ace176b91d86",
+    "cycle_id": "CYC-E9311C6A8191",
+    "operation_id": "9b64a48a80410eac7e48ba2a992034fefc0d27554384639961a09347bbedda92"
+  },
+  "terminal_receipt_sha256": "ff65b0648fd4954b822170c25d3cc2487c23e5eb7993597f41c25c7e007907e9",
+  "start_receipt_sha256": "7108a946e888e312919f7e15c7bb0b775f01447e6cbefc7e73170af05517b13a",
+  "handoff_receipt_sha256": "7953f2c3e429ed6355fd09bc02ce3355b55318adb4aea468abe65b8a719af368",
+  "native_feedback": "PASS",
+  "pickup_enabled": true,
+  "pilot": null,
+  "unresolved_inferences": 0,
+  "held_queue_sha256": "29860182b843743ec6e1b2a58546479646b70d32260256ae1ecd2e2f8e7adfe9"
+}

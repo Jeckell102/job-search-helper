@@ -1,0 +1,11 @@
+# Final technical handoff (sanitized)
+
+Operational acceptance established December 5, 2026, at 3:02 PM Eastern. The live case ledger and existing current request reader account for 276 actual current partials without duplicates: 15 requests, 163 investigations, 98 holds. There are 282 unique historical/current occurrences across 277 retained cases. The dashboard consumes live intake, not a historical preview.
+
+The newly emitted Renesas request CYC-E9311C6A8191 reached the independent host. Defective candidate attempts were rejected and preserved; unrelated Workday behavior was restored via a guarded inverse release. The precise reviewed successor WRAP-0c7239db5c used native edit and immutable test receipts, passed native admission and fresh terminal validation on REL-38d056bd51eceb1906937ffd. Result PASS, 713 full postings with stable public inventory and exact wrapper invocation. Native feedback PASS, task LIVE_VALIDATED, pickup restored; no unresolved inference and protected held queue unchanged. The read-only scan did not publish job records.
+
+A Jetson pre-reservation service-identity timeout was diagnosed from exact timing and append-only receipt evidence, then repaired with a bounded read-only retry and an audited prestart-failure tombstone. The exact failed request was reconciled without replay or invented model response. Three disconnected focused recovery tests passed. The source and database backups remain on the authorized host and are not published.
+
+The release package contains only the final project-owned source delta, tests and preimage/postimage verification digests. All 34 scraper/host and 3 Jetson postimages were independently reconstructed from exact preimages with git apply. The configured backup branch does not contain the complete current installed native runtime, so the patch is intentionally an exact-base deliverable rather than a misleading full checkout snapshot. Never apply to an arbitrary base or bypass release and admission controls.
+
+User approved the completed project. Approval initiates the existing mandatory closeout workflow without requiring a separate instruction. The private dashboard and local backup/rollback evidence remain in the authorized workspace.
