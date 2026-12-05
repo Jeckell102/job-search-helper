@@ -1,0 +1,111 @@
+diff --git a/AGENTS.md b/AGENTS.md
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -16,3 +16,3 @@
+ - Preserve the existing dirty working tree and other agents' work. Use read-only inspection first; distinguish installed/pinned runtime from checkout source, and historic evidence from current observations.
+-- **Test the user's outcome early.** At start or resumption, identify the smallest authorized attempt through the actual workflow that would show whether the product works. Run it as soon as its existing prerequisites are met. Before adding a test, review or attestation, ask which defect or agreed criterion it addresses and what decision its result would change. Skip it if neither result changes the decision. When an individual failure is acceptable, record it and continue to the next eligible case. Withhold release of any candidate whose correctness is unproven. See [choosing the next product test](docs/project/PROJECT_DEVELOPMENT_STANDARD.md#choosing-the-next-product-test).
++- **Test the user's outcome early.** Follow the [decision rule for checks and holds](docs/project/PROJECT_DEVELOPMENT_STANDARD.md#minimum-sufficient-qa-contract). At start or resumption, use applicable evidence or make the smallest authorized attempt that shows whether the product works.
+ - **Company Repair testing:** Before running any test or commissioning a testing lane for this project, read and follow the [Company Repair Testing Protocol](docs/project/company-repair/TESTING_PROTOCOL.md). Test only the requested scope, use bounded focused fixtures, preserve evidence, and report exact commands and outcomes. Do not silently expand a test into unrelated scans, model inference, service activity, publication or native state changes.
+diff --git a/docs/project/PROJECT_DEVELOPMENT_STANDARD.md b/docs/project/PROJECT_DEVELOPMENT_STANDARD.md
+--- a/docs/project/PROJECT_DEVELOPMENT_STANDARD.md
++++ b/docs/project/PROJECT_DEVELOPMENT_STANDARD.md
+@@ -16,9 +16,7 @@
+ 
+-Before spending another cycle on qualification, ask what you would do if the proposed check passed and what you would do if it failed. If both answers are the same, drop the extra check. Honor existing safeguards at the stage they govern. Escalate a proposed change to an agreed acceptance criterion to the user.
+-
+-### Minimum-sufficient QA contract
+-
+-Every proposed test must name the exact question it answers, the smallest test that can answer it, its pass condition, the decision that would change if it fails, and its stop condition. If both outcomes lead to the same action, do not run the test. Keep product correctness, safety/integrity, and release admission as separate proof layers; a release gate must not be used to judge an individual function, and a full-system run must not be required to prove a single-function change.
+-
+-At the start of a milestone, mark each check **required** or **optional**. Required checks can block that milestone; optional confidence checks cannot delay it unless they reveal a concrete safety, correctness, identity, publication or data-integrity risk. Once the milestone contract is satisfied, preserve the evidence and proceed—do not add new required checks without new evidence or the user's approval.
++### Minimum-sufficient QA contract
++
++**A test, review, attestation or approval may hold an action only when the current stage requires it or a concrete finding puts correctness, safety, identity, publication or data integrity at risk.** Name the requirement or finding and the exact action it affects. For a proposed check, identify the question, the smallest useful method, the pass condition, what changes on failure, and when to stop. If pass and fail lead to the same action, skip it. Apply existing authorization and safeguards at the actions they govern. Take proposed changes to agreed acceptance criteria to the user.
++
++Use the existing handoff or regular progress update to cite applicable evidence and name the next authorized action. Reuse a receipt when it covers the same criterion, candidate, relevant source and dependencies, and proof stage. When the criterion is satisfied, stop checking and proceed. If required proof or authority is missing, identify the affected action and continue other eligible work. A historical experiment, reviewer suggestion, or checklist entry carries only the authority of its original scope.
+ 
+@@ -56,3 +54,3 @@
+ 
+-Track each evidence gap by **employer, source revision, failure fingerprint and proof type**. For projects outside employer qualification, use the entity under review in the employer field. Use the existing evidence record or handoff so the attempt history survives a change of reviewer.
++Track each evidence gap by **employer, source revision, failure fingerprint and proof type**. For projects outside employer qualification, use the entity under review in the employer field. Carry the prior evidence and remaining attempt budget in the existing evidence record or handoff so they survive a change of reviewer or session.
+ 
+diff --git a/docs/TESTING_AND_QA_GUIDE.md b/docs/TESTING_AND_QA_GUIDE.md
+--- a/docs/TESTING_AND_QA_GUIDE.md
++++ b/docs/TESTING_AND_QA_GUIDE.md
+@@ -5,5 +5,5 @@
+ 1. Select the affected component and its focused tests below. Inspect test setup and existing failures before running; use disposable fixtures for anything capable of writing.
+-2. Record the tested source path/revision, exact invocation, interpreter, fixture, result, and limitations. If the change spans a boundary, run the corresponding integration and negative/recovery tests.
+-3. For an independent QA assignment, compare implementation against the approved requirement and actual source evidence. Record a verdict and required corrections, not merely a pass count.
+-4. Before acceptance, check the applicable [release guide](RELEASE_MANAGEMENT.md). Update this guide when a contract, regression test or acceptance gate changes.
++2. Record the tested source path/revision, exact invocation, interpreter, fixture, result, and limitations. Use the [shared decision rule](project/PROJECT_DEVELOPMENT_STANDARD.md#minimum-sufficient-qa-contract) to choose integration, negative or recovery checks that address an agreed criterion or a concrete affected risk.
++3. For an independent QA assignment, compare implementation against the approved requirement and actual source evidence. Record a verdict and required corrections, not merely a pass count.
++4. Use the [release guide](RELEASE_MANAGEMENT.md) when the action under review is a release or a separately authorized operation governed by it. Apply the agreed evidence for the current stage. Update this guide when a contract, regression test or acceptance gate changes.
+ 
+@@ -35,3 +35,5 @@
+ 
+-## Staged wrapper evaluation: mandatory proof before promotion
++## Archived staged wrapper comparison
++
++These criteria governed the closed staged comparison. Use the [ordinary wrapper procedure](wrapper-agents/ordinary-repair.md) for current wrapper repair and its separate live and release stages.
+ 
+diff --git a/docs/project/company-repair/TESTING_PROTOCOL.md b/docs/project/company-repair/TESTING_PROTOCOL.md
+--- a/docs/project/company-repair/TESTING_PROTOCOL.md
++++ b/docs/project/company-repair/TESTING_PROTOCOL.md
+@@ -2,3 +2,3 @@
+ 
+-**Required before testing this project.** Applies to the coordinator, development lanes and independent reviewers working on Company Repair, including shared-module changes prepared for this project. It supplements the repository [testing and QA guide](../../TESTING_AND_QA_GUIDE.md), [roadmap](ROADMAP.md) and [QA-loop guard](QA_LOOP_GUARD.md); it grants no operational authority.
++**Required before testing this project.** Applies to the coordinator, development lanes and independent reviewers working on Company Repair, including shared-module changes prepared for this project. Use the [repository testing guide](../../TESTING_AND_QA_GUIDE.md), the [project roadmap](ROADMAP.md), and the [shared QA loop guard](../PROJECT_DEVELOPMENT_STANDARD.md#qa-loop-guard). Existing native authorization governs operational actions.
+ 
+diff --git a/docs/project/company-repair/QA_LOOP_GUARD.md b/docs/project/company-repair/QA_LOOP_GUARD.md
+--- a/docs/project/company-repair/QA_LOOP_GUARD.md
++++ b/docs/project/company-repair/QA_LOOP_GUARD.md
+@@ -1,14 +1,12 @@
+-# QA-loop guard for the repair wall
+-
+-The wall must distinguish a release gate from a work stoppage. A release may
+-remain on `HOLD` while the project continues through another safe lane.
+-
+-The executable source-only candidate is
+-`work/company-repair-development-20261202/qa-loop-guard-source-only/qa_loop_guard.py`;
+-its pure decision function is covered by the isolated ten-test suite. The
+-coordinator or retry scheduler must pass the recorded proof key and attempt
+-ledger to that function before starting another acquisition, re-parse, or
+-model escalation. The candidate returns a machine-readable state and
+-`retry_allowed` flag; the serving checkout remains unchanged until independent
+-review and native admission.
++# Company Repair QA-loop prototype and historical evidence
++
++For active work, follow the [shared QA loop guard](../PROJECT_DEVELOPMENT_STANDARD.md#qa-loop-guard) and the [Company Repair testing protocol](TESTING_PROTOCOL.md). Use the existing evidence record or handoff to track prior attempts. Hold the affected release while its required proof is missing and continue other eligible work.
++
++## Historical prototype design and test record
++
++The following sections describe the isolated evaluator, its proposed caller contract, and the December 3 examples. The [handoff](HANDOFF.md#executable-qa-loop-wall--december-3-140-pm-est) records source-only verification. The prototype and its ledger are reference material for future design work. Current operations use their existing native controls.
++
++The evaluator at
++`work/company-repair-development-20261202/qa-loop-guard-source-only/qa_loop_guard.py`
++accepted a proof key and attempt ledger and returned a state and `retry_allowed` flag. The initial isolated test suite covered the decision function.
+ 
+@@ -160,3 +158,3 @@
+ 
+-## Current ATS example
++## Historical ATS example
+ 
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -2,2 +2,6 @@
+ 
++## 2026-12-05 — clearer instructions for ending unnecessary checks
++
++- Clarified when a check may hold work, when agents can reuse existing proof, and which instructions belong to the closed wrapper comparison and isolated Company Repair evaluator. Existing operational safeguards still govern live validation and release. [Roadmap](project/qa-guardrail-clarification-20261205/ROADMAP.md).
++
+ ## 2026-12-05 — fresh partial intake coverage and exact source-gap evidence
+diff --git a/docs/project/DECISION_LOG.md b/docs/project/DECISION_LOG.md
+--- a/docs/project/DECISION_LOG.md
++++ b/docs/project/DECISION_LOG.md
+@@ -158,2 +158,5 @@
+ 
++## 2026-12-05 — checks apply to the action they govern
++
++Use the shared development standard to decide when a check can hold an action. Record applicable evidence and any remaining attempt budget in the existing handoff. Keep the closed comparison and isolated evaluator as reference material. Consider automation only if ordinary work still shows a recurring repeat-check problem that existing records can identify. [Reviewed roadmap](qa-guardrail-clarification-20261205/ROADMAP.md).
+ 
